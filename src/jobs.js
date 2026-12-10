@@ -7,6 +7,7 @@ const CATS = ['Miso is waiting by your desk ðŸ±', 'Miso is tapping the clock ðŸ
 // Daily reminder: at or after each user's reminder time (their own time zone), once per local day,
 // only if they still have an unmet daily goal.
 async function sendReminders() {
+  let sent = 0;
   const due = await db.many(
     `SELECT id, timezone, reminder_time,
             (now() AT TIME ZONE timezone)::date AS local_date,
@@ -27,8 +28,12 @@ async function sendReminders() {
       [u.id, u.timezone, u.local_date]
     );
     const todo = unmet.filter((g) => g.done < g.target_per_period);
-    await db.query('UPDATE users SET last_reminded_on = $2 WHERE id = $1', [u.id, u.local_date]);
-    if (!todo.length) continue;
+    // Claim today's reminder atomically, so two job runs at once can't both send it.
+    const claimed = await db.one(
+      `UPDATE users SET last_reminded_on = $2 WHERE id = $1 AND (last_reminded_on IS NULL OR last_reminded_on < $2)
+       RETURNING id`, [u.id, u.local_date]);
+    if (!claimed || !todo.length) continue;
+    sent += 1;
     const g = todo[0];
     const line = CATS[Math.floor(Math.random() * CATS.length)];
     await notify(u.id, 'reminder', {
@@ -38,6 +43,7 @@ async function sendReminders() {
     });
     await db.track(u.id, 'reminder_sent', { lateness_min: Math.max(0, Math.round(Number(u.late_min))), goal_id: g.id });
   }
+  return sent;
 }
 
 // Weekly winner: once per pack per week, after Monday 00:00 in the pack's time zone.
@@ -46,12 +52,16 @@ async function announceWinners() {
     `SELECT *, date_trunc('week', now() AT TIME ZONE timezone)::date AS this_monday FROM packs
       WHERE last_winner_week IS NULL OR last_winner_week < date_trunc('week', now() AT TIME ZONE timezone)::date`
   );
+  let announced = 0;
   for (const p of packs) {
-    await db.query('UPDATE packs SET last_winner_week = $2 WHERE id = $1', [p.id, p.this_monday]);
-    if (!p.last_winner_week) continue; // new pack: nothing to announce yet
+    const claimed = await db.one(
+      `UPDATE packs SET last_winner_week = $2 WHERE id = $1 AND (last_winner_week IS NULL OR last_winner_week < $2)
+       RETURNING id`, [p.id, p.this_monday]);
+    if (!claimed || !p.last_winner_week) continue; // already done, or a new pack with nothing to announce yet
     const board = await leaderboard(p, 'last_week');
     const winner = board[0];
     if (!winner || winner.points === 0) continue;
+    announced += 1;
     const members = await db.many('SELECT user_id FROM pack_members WHERE pack_id = $1', [p.id]);
     for (const m of members) {
       await notify(m.user_id, 'weekly_winner', {
@@ -61,6 +71,7 @@ async function announceWinners() {
       });
     }
   }
+  return announced;
 }
 
 function startJobs() {

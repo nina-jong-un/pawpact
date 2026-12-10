@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS checkins (
   status         TEXT NOT NULL DEFAULT 'ok' CHECK (status IN ('ok', 'under_review', 'removed')),
   created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE checkins ADD COLUMN IF NOT EXISTS photo_bytes INT;
 CREATE INDEX IF NOT EXISTS checkins_pack_created ON checkins (pack_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS checkins_user_created ON checkins (user_id, created_at DESC);
 

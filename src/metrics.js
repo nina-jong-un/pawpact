@@ -1,5 +1,3 @@
-const fs = require('fs');
-const path = require('path');
 const db = require('./db');
 const { leaderboard } = require('./packs');
 
@@ -20,13 +18,6 @@ function p95() {
   return Math.round(s[Math.floor(s.length * 0.95)] || s[s.length - 1]);
 }
 
-function dirSizeMb(dir) {
-  try {
-    return fs.readdirSync(dir).reduce((sum, f) => sum + fs.statSync(path.join(dir, f)).size, 0) / 1e6;
-  } catch {
-    return 0;
-  }
-}
 
 const n = (v) => (v === null || v === undefined ? null : Number(v));
 const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : null);
@@ -46,7 +37,7 @@ function target(value, goal) {
   return 'red';
 }
 
-async function computeMetrics(uploadDir) {
+async function computeMetrics() {
   const W = "now() - interval '7 days'";
   const members = n((await db.one('SELECT COUNT(DISTINCT user_id) AS c FROM pack_members')).c);
   const active = n((await db.one(`SELECT COUNT(DISTINCT e.user_id) AS c FROM events e WHERE e.created_at > ${W}
@@ -132,7 +123,7 @@ async function computeMetrics(uploadDir) {
   const left = n((await db.one(`SELECT COUNT(*) AS c FROM events WHERE name = 'pack_left' AND created_at > ${W}`)).c);
 
   const northStar = active ? Math.round((okCheckins / active) * 10) / 10 : null;
-  const storageMb = dirSizeMb(uploadDir);
+  const storageMb = n((await db.one('SELECT COALESCE(SUM(photo_bytes), 0) AS b FROM checkins')).b) / 1e6;
 
   const success = [
     { area: 'North star', name: 'Verified check-ins per active member (7 days)', value: northStar, unit: '', target: '≥ 5', status: target(northStar, 5) },
@@ -159,7 +150,7 @@ async function computeMetrics(uploadDir) {
     { name: 'Members who left a pack (7 days)', value: pct(left, members), unit: '%', threshold: '> 5%', status: guard(pct(left, members), 5) },
     { name: 'Photo storage per member', value: members ? Math.round((storageMb / members) * 10) / 10 : null, unit: ' MB', threshold: '> 30 MB', status: guard(members ? storageMb / members : null, 30) },
     { name: 'Privacy incidents', value: null, unit: '', threshold: '> 0', status: 'manual', note: 'Photos are only served to pack members; track incidents by hand' },
-    { name: 'Hosting cost', value: null, unit: '', threshold: '> $5 / month', status: 'manual', note: 'Check Usage in the Railway dashboard' },
+    { name: 'Hosting cost', value: null, unit: '', threshold: '> $0 / month', status: 'manual', note: 'Check the usage pages of your host and Supabase' },
   ];
 
   return {

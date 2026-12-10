@@ -1,5 +1,4 @@
 const path = require('path');
-const fs = require('fs');
 const crypto = require('crypto');
 const express = require('express');
 const session = require('express-session');
@@ -12,12 +11,10 @@ const { initPush, getPublicKey, notify } = require('./push');
 const { leaderboard, streakFor, localToday } = require('./packs');
 const { pointsForCheckin, bonusForStreak } = require('./scoring');
 const { computeMetrics, latencyMiddleware } = require('./metrics');
-const { startJobs } = require('./jobs');
+const { startJobs, sendReminders, announceWinners } = require('./jobs');
+const storage = require('./storage');
 
 const PORT = process.env.PORT || 3000;
-// Photos go to UPLOAD_DIR, or to the Railway volume if one is attached, or to ./uploads locally.
-const UPLOAD_DIR = process.env.UPLOAD_DIR
-  || (process.env.RAILWAY_VOLUME_MOUNT_PATH ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'uploads') : path.join(__dirname, '..', 'uploads'));
 const IS_PROD = process.env.NODE_ENV === 'production';
 const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
 const MAX_PHOTO_AGE_MIN = 15;
@@ -31,8 +28,6 @@ const GOAL_TEMPLATES = {
   read: { name: 'Read', emoji: '📖', cadence: 'daily', target_per_period: 1, max_per_day: 1, points: 10 },
   water: { name: 'Drink water', emoji: '💧', cadence: 'daily', target_per_period: 1, max_per_day: 1, points: 5 },
 };
-
-fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
 const app = express();
 app.set('trust proxy', 1); // Railway terminates HTTPS at its proxy
@@ -374,7 +369,13 @@ app.post('/api/checkins', requireUser, (req, res, next) => {
   const pack = await membership(goal.pack_id, userId);
 
   const key = `${crypto.randomUUID()}.${ext}`;
-  fs.writeFileSync(path.join(UPLOAD_DIR, key), req.file.buffer);
+  try {
+    await storage.save(key, req.file.buffer);
+  } catch (err) {
+    await db.track(userId, 'photo_upload_failed', { error: 'storage' });
+    console.error('[storage]', err.message);
+    fail(502, "Couldn't save your photo. Please try again in a moment.");
+  }
 
   const today = await localToday(pack.timezone);
   const counts = await db.one(
@@ -385,9 +386,9 @@ app.post('/api/checkins', requireUser, (req, res, next) => {
   const points = pointsForCheckin(goal, counts.goal_today);
   const duration = parseInt(b.duration_min, 10);
   let checkin = await db.one(
-    `INSERT INTO checkins (goal_id, pack_id, user_id, photo_key, note, duration_min, points_awarded)
-     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
-    [goal.id, pack.id, userId, key, String(b.note || '').trim().slice(0, 140) || null,
+    `INSERT INTO checkins (goal_id, pack_id, user_id, photo_key, photo_bytes, note, duration_min, points_awarded)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+    [goal.id, pack.id, userId, key, req.file.size, String(b.note || '').trim().slice(0, 140) || null,
       Number.isFinite(duration) && duration > 0 ? Math.min(duration, 24 * 60) : null, points]);
 
   const streak = await streakFor(userId, pack.id, pack.timezone);
@@ -503,7 +504,7 @@ app.delete('/api/checkins/:id', requireUser, async (req, res) => {
   const { c } = await loadCheckin(req.params.id, req.session.userId);
   if (c.user_id !== req.session.userId) fail(403, 'You can only delete your own check-ins');
   await db.query('DELETE FROM checkins WHERE id = $1', [c.id]);
-  fs.rm(path.join(UPLOAD_DIR, c.photo_key), { force: true }, () => {});
+  storage.remove(c.photo_key);
   res.json({ ok: true });
 });
 
@@ -513,8 +514,10 @@ app.get('/api/photos/:id', requireUser, async (req, res) => {
     `SELECT c.photo_key FROM checkins c JOIN pack_members m ON m.pack_id = c.pack_id AND m.user_id = $2
       WHERE c.id = $1 AND c.status <> 'removed'`, [req.params.id, req.session.userId]);
   if (!c) return res.status(404).end();
+  const photo = await storage.read(c.photo_key);
+  if (!photo) return res.status(404).end();
   res.set('Cache-Control', 'private, max-age=86400');
-  res.sendFile(path.join(UPLOAD_DIR, c.photo_key));
+  res.type(photo.type).send(photo.buffer);
 });
 
 // ---------- notifications and push ----------
@@ -560,7 +563,19 @@ app.post('/api/events', requireUser, async (req, res) => {
 app.get('/api/admin/metrics', requireUser, async (req, res) => {
   const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
   if (!(await isAdmin(user))) fail(403, 'Admins only');
-  res.json(await computeMetrics(UPLOAD_DIR));
+  res.json(await computeMetrics());
+});
+
+// ---------- scheduled jobs (called by an external scheduler) ----------
+// On hosts that sleep when idle (Render free), a free scheduler such as cron-job.org calls this
+// every 5 minutes. That wakes the app, sends due reminders and keeps the database active.
+app.all('/api/cron', async (req, res) => {
+  const secret = process.env.CRON_SECRET;
+  const given = req.get('x-cron-secret') || req.query.key;
+  if (!secret || given !== secret) return res.status(401).json({ error: 'Bad cron key' });
+  const reminders = await sendReminders();
+  const winners = await announceWinners();
+  res.json({ ok: true, reminders, winners, at: new Date().toISOString() });
 });
 
 // ---------- static app ----------
@@ -586,8 +601,9 @@ async function main() {
   await loadTimezones();
   await initSessions();
   await initPush();
+  console.log(`[storage] photos go to ${await storage.init()}`);
   if (process.env.DISABLE_JOBS !== 'true') startJobs();
-  app.listen(PORT, () => console.log(`🐾 PawPact listening on :${PORT} · photos in ${UPLOAD_DIR}`));
+  app.listen(PORT, () => console.log(`🐾 PawPact listening on :${PORT}`));
 }
 
 if (require.main === module) {

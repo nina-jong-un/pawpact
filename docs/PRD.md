@@ -140,21 +140,23 @@ Push uses the standard Web Push protocol (VAPID keys), so no third-party service
 
 - **App:** Node.js with Express, server-rendered pages plus a small amount of vanilla JavaScript. One service.
 - **Database:** PostgreSQL.
-- **Photo storage:** a persistent volume attached to the app (compressed photos, about 150 KB each).
+- **Photo storage:** a private Supabase Storage bucket (compressed photos, about 150 KB each).
 - **Push:** Web Push via the `web-push` library; a service worker in the browser.
-- **Jobs:** an in-process scheduler (every 15 minutes) for reminders and the weekly reset.
-- **Hosting:** Railway (see below).
+- **Jobs:** an authenticated `/api/cron` endpoint, called every 5 minutes by a free scheduler (cron-job.org), for reminders and the weekly reset.
+- **Hosting:** Render free web service + Supabase free (Postgres and Storage). See below.
 
-### Hosting decision: Railway over Render
+### Hosting decision: a $0 stack
 
-| Need | Railway (Free / Hobby) | Render (Free) |
+The first choice was Railway (app, database and disk in one project), but its free trial had ended, and the budget is $0. Each free service has a gap, and the design covers it:
+
+| Need | Service | Gap and how it's covered |
 | --- | --- | --- |
-| Always-on app for reminders | Free plan apps may sleep when idle; Hobby ($5/month) stays up | Spins down after 15 minutes idle; about 1 minute to wake, so scheduled reminders would miss |
-| Database | Postgres in the same project, no expiry | Free Postgres is deleted 30 days after creation |
-| Photo storage | Volume: 0.5 GB on Free, 5 GB on Hobby | No persistent disk on free; files are lost on every restart |
-| Cost | $5 of usage free each month, then Hobby is $5/month | $0, with the limits above |
+| Run the app | Render (free) | Sleeps after 15 minutes idle → the scheduler wakes it every 5 minutes |
+| Database | Supabase Postgres (free, 500 MB) | Pauses after a week of inactivity → the scheduled job touches it every 5 minutes |
+| Photo storage | Supabase Storage (free, 1 GB) | Render has no disk on free → photos go to a private bucket |
+| Reminders | cron-job.org (free) | Calls `/api/cron` with a secret key |
 
-Railway wins because it has a lasting database, a disk for proof photos and an app that can stay awake for reminders, all in one project. Render's free tier would need an outside database and an outside photo store to work at all.
+Render's own free Postgres was ruled out because it's deleted 30 days after creation. If the budget allows later, Railway Hobby (about $5 a month) runs the same code with no scheduler.
 
 ## Success metrics
 
@@ -198,7 +200,7 @@ Guardrails are the things that must **not** get worse while we push the success 
 | Reminder delivery lateness | Reminders arrive on time | p95 minutes between scheduled time and sent time | Over 20 minutes | Check the job scheduler and app sleep |
 | Leave-pack rate | Competition stays friendly | % of members who leave a pack in a week | Over 5% | Interview leavers; soften leaderboard (show "most improved") |
 | Privacy incidents | Personal photos stay private | Any photo served to a non-member, or any data leak | 0, always | Stop the rollout, fix, tell users |
-| Hosting cost | Free to run | Monthly Railway usage | Over $5 | Compress harder, archive old photos |
+| Hosting cost | Free to run | Usage against the Render, Supabase and cron-job.org free plans | Any paid usage, or over 80% of a free limit | Compress harder, archive old photos |
 | Storage per active member | Disk doesn't fill | MB of photos per member per month | Over 30 MB | Lower photo size |
 
 ## Instrumentation plan
@@ -228,7 +230,7 @@ This section frames the build the way a Forward Deployed Engineer would run a de
 | **Translate pain into requirements with acceptance criteria** | Every FR has a testable acceptance criterion |
 | **Design the data model first** | Tables are defined before any screen, and every metric is a query over them |
 | **Configuration, not code changes** | Goals, cadences, points and reminder times are data the pack owner edits, so a new pack with new habits needs no deploy |
-| **Environment and secrets management** | `DATABASE_URL`, `SESSION_SECRET`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `UPLOAD_DIR` set in Railway variables, never in the repo |
+| **Environment and secrets management** | `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY` and `CRON_SECRET` set in Render's environment, never in the repo; the session secret and push keys are generated on first start |
 | **Observability** | Structured logs, a `/health` endpoint, the admin Metrics page and the guardrail thresholds above |
 | **Pilot with exit criteria** | 8-week pilot, then decide to scale, iterate or stop using the north star and guardrails |
 | **Feedback loop** | In-app "Send feedback" link and a weekly 10-minute check-in with the pack organiser |
@@ -251,7 +253,7 @@ This section frames the build the way a Forward Deployed Engineer would run a de
 | Privacy of personal photos | Photos only visible to pack members; served through authenticated routes; delete on request |
 | Push doesn't work on iPhone unless installed | Onboarding step that shows how to add to home screen; in-app bell as a fallback |
 | Notification fatigue | Mute per pack; reminders only if the target isn't met |
-| Storage fills up | On-device compression (about 150 KB per photo); photos older than 90 days can be thumbnailed |
+| Storage fills up (1 GB free) | On-device compression (about 150 KB per photo); photos older than 90 days can be thumbnailed |
 
 ## Decisions on the open questions
 

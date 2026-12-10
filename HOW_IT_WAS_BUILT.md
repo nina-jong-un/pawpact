@@ -2,7 +2,7 @@
 
 A step-by-step walkthrough of how this project went from an idea to a live app. It's written so you can redo it yourself and explain it in an interview.
 
-The short version: **PRD with metrics first, then the data model, then a real app (Node.js + PostgreSQL) whose front end doubles as a clickable prototype, then GitHub and Railway.**
+The short version: **PRD with metrics first, then the data model, then a real app (Node.js + PostgreSQL) whose front end doubles as a clickable prototype, then GitHub and a $0 hosting setup: Render + Supabase + cron-job.org.**
 
 ---
 
@@ -34,7 +34,7 @@ Before any screen, the tables were written in [`src/schema.sql`](src/schema.sql)
 | **Node.js + Express** | One small server that's easy to read. No framework magic to explain |
 | **PostgreSQL** | Leaderboards, streaks and metrics are just SQL queries |
 | **Sessions stored in Postgres** | Logins survive restarts; no extra service like Redis |
-| **Photos on a disk volume** | The simplest private storage. Photos are compressed on the phone to about 150 KB, so 0.5 GB holds about 3,000 check-ins |
+| **Photos in Supabase Storage** | A private bucket on Supabase's free plan (1 GB). Photos are compressed on the phone to about 150 KB, so it holds about 6,000 check-ins. [`src/storage.js`](src/storage.js) can also use a local disk |
 | **Web Push** | Free and standard. Works on Android, desktop, and iPhone (16.4+) once the app is added to the Home Screen |
 
 ### Step 3: Make the guardrails real in code
@@ -52,11 +52,11 @@ Before any screen, the tables were written in [`src/schema.sql`](src/schema.sql)
 
 ### Step 5: Background jobs
 
-[`src/jobs.js`](src/jobs.js) runs every 5 minutes inside the app. It sends due reminders and, once a week per pack, announces last week's winner. That's why the app must stay awake, which shaped the hosting choice.
+[`src/jobs.js`](src/jobs.js) sends due reminders and, once a week per pack, announces last week's winner. Render's free plan puts the app to sleep after 15 minutes without visitors, so an in-app timer alone would miss reminders. Instead, a free scheduler (cron-job.org) calls `/api/cron?key=…` every 5 minutes. That wakes the app, runs the jobs, and keeps Supabase from pausing the database for inactivity. Each reminder is "claimed" with a single SQL update, so two runs at the same moment can never send it twice.
 
 ### Step 6: Secrets that set themselves up
 
-The session secret and the push (VAPID) keys are generated on first start and stored in the `app_settings` table, unless you set them as variables. Photos go to the Railway volume automatically through `RAILWAY_VOLUME_MOUNT_PATH`. Fewer manual steps means fewer ways to break a deploy.
+The session secret and the push (VAPID) keys are generated on first start and stored in the `app_settings` table, unless you set them as variables. The private photo bucket is created on first start too, and SSL turns on automatically for a Supabase database. Fewer manual steps means fewer ways to break a deploy.
 
 ---
 
@@ -75,63 +75,73 @@ The session secret and the push (VAPID) keys are generated on first start and st
 
 ---
 
-## Part 4: Deploying on Railway
+## Part 4: Deploying for free
 
-### Why Railway and not Render
+### Why this setup
 
-| Need | Railway | Render (free) |
+The first plan was Railway (app, database and disk in one place), but its free trial had ended. Rather than pay, the app was adapted to free services, each covering another's gap:
+
+| Piece | Service (free plan) | Its limit, and how it's handled |
 | --- | --- | --- |
-| App stays awake for reminders | Yes | Sleeps after 15 minutes idle; about a minute to wake |
-| Database | Postgres in the same project | Free Postgres is deleted after 30 days |
-| Disk for photos | Volume (0.5 GB free, 5 GB on Hobby) | No disk on free; files vanish on restart |
-| Cost | $5 of free usage a month; Hobby is $5 a month | Free, with the limits above |
+| App | **Render** web service | Sleeps after 15 minutes idle and has no disk → photos go to Supabase, and the scheduler wakes it |
+| Database | **Supabase** Postgres (500 MB) | Pauses after a week without activity → the scheduler touches it every 5 minutes |
+| Photos | **Supabase** Storage (1 GB, private bucket) | Plenty at about 150 KB a photo |
+| Reminders | **cron-job.org** | Calls `/api/cron` every 5 minutes |
+
+Render's free database wasn't used because it's deleted after 30 days. One trade-off to mention in interviews: Render gives 750 free hours a month and one always-awake service uses about 744, so this setup has room for one app.
 
 ### Step 1: Create the GitHub repository
 
-1. Go to [github.com/new](https://github.com/new), name it `pawpact`, set it to **Private**, and leave "Add a README" unticked.
+1. Go to [github.com/new](https://github.com/new), name it `pawpact`, and leave "Add a README" unticked.
 2. Push the code (done from Claude's session for this project).
 
-### Step 2: Create the Railway project
+### Step 2: Create the Supabase project (database + photo storage)
 
-1. Go to [railway.com](https://railway.com) and click **Login** → **Continue with GitHub**. Approve access.
-2. Click **New Project** → **Deploy from GitHub repo**. If `pawpact` isn't listed, click **Configure GitHub App** and give Railway access to the repo.
-3. Pick **pawpact**. Railway starts building straight away. The first deploy will fail or crash because there's no database yet. That's expected.
+1. Go to [supabase.com](https://supabase.com) → **Start your project** → sign in with GitHub.
+2. Click **New project**. Name it `pawpact`, click **Generate a password** and **copy it somewhere safe**, and pick the region closest to you (for India: Mumbai, `ap-south-1`). Click **Create new project** and wait about 2 minutes.
+3. Copy the **database connection string**: click **Connect** at the top of the project → **Connection string** → under **Session pooler**, copy the string. It looks like `postgresql://postgres.abcd…:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres`. Replace `[YOUR-PASSWORD]` with the password from step 2 (no square brackets). Use the **Session pooler**, not "Direct connection": Render can't reach the direct one.
+4. Copy the **Project URL**: **Project Settings** → **Data API** (or the **Connect** dialog). It looks like `https://abcd….supabase.co`.
+5. Copy the **secret key**: **Project Settings** → **API Keys** → under **Secret keys**, reveal and copy the key that starts with `sb_secret_`. Never share it or put it in GitHub.
 
-### Step 3: Add the database
+You don't need to create tables or a storage bucket. The app does both on its first start.
 
-1. On the project canvas, click **Create** (or **+ New**) → **Database** → **PostgreSQL**.
-2. Wait until it shows as active.
+### Step 3: Deploy the app on Render
 
-### Step 4: Add a volume for photos
+1. Go to [render.com](https://render.com) → **Get Started** → sign up with GitHub.
+2. Click **New** → **Blueprint**. Connect GitHub if asked, and give Render access to the `pawpact` repo.
+3. Pick **pawpact**. Render reads `render.yaml` and asks for three values. Paste them in:
+   - `DATABASE_URL`: the Session pooler string from Step 2.3, with your password in it
+   - `SUPABASE_URL`: the Project URL from Step 2.4
+   - `SUPABASE_SECRET_KEY`: the `sb_secret_…` key from Step 2.5
+4. Click **Apply** (or **Deploy Blueprint**). The first build takes 2 to 4 minutes.
+5. Open the service. Your link is at the top, like `https://pawpact-xxxx.onrender.com`. Visiting `/health` should show `{"ok":true,"db":"up"}`.
+6. In the service's **Environment** tab, copy the value of `CRON_SECRET` (Render made it for you). You need it in the next step.
 
-1. Right-click the **pawpact** service on the canvas (or press `⌘K` / `Ctrl+K`) and choose **Attach volume** / **Create volume**.
-2. Pick the **pawpact** service and set the mount path to `/data`.
+### Step 4: Set up reminders with cron-job.org
 
-### Step 5: Set the variables
+1. Go to [cron-job.org](https://cron-job.org) → **Sign up** (free) and confirm your email.
+2. Click **Create cronjob**.
+3. Title: `PawPact jobs`. URL: `https://YOUR-APP.onrender.com/api/cron?key=YOUR_CRON_SECRET` (use your own link and the secret from Step 3.6).
+4. Schedule: **Every 5 minutes**. Click **Create**.
+5. After a few minutes, the job's history should show successful runs (status 200).
 
-1. Click the **pawpact** service → **Variables** → **New Variable**.
-2. Add `DATABASE_URL` with the value `${{Postgres.DATABASE_URL}}`. Type it exactly like that: Railway replaces it with the real database address.
-3. Add `NODE_ENV` with the value `production`.
-4. Optional: add `ADMIN_EMAILS` with your email, so only you see the Metrics page. Otherwise the first person to sign up is the admin.
-5. Click **Deploy** (or **Apply changes**) to redeploy.
+### Step 5: Try it on your phone
 
-### Step 6: Get a public link
-
-1. In the service, open **Settings** → **Networking** → **Generate Domain**.
-2. You get a link like `pawpact-production.up.railway.app`. Open it, and `/health` should show `{"ok":true,"db":"up"}`.
-
-### Step 7: Try it on your phone
-
-1. Open the link on your phone and sign up first (you become the admin).
+1. Open the link on your phone and sign up first (the first person to sign up is the admin).
 2. Create a pack, then share the invite link with a friend.
 3. On iPhone: tap Share → **Add to Home Screen**, open PawPact from the Home Screen, then go to **Me** → **Turn on** notifications.
 4. Log a check-in and check that your friend gets the notification.
 
-### Step 8: Keep an eye on it
+### Step 6: Keep an eye on it
 
-- **Railway → Observability / Logs** shows server logs and errors.
-- **Railway → Usage** shows what you're spending against the $5.
+- **Render → Logs** shows server logs and errors. **Render → Metrics** shows response times.
+- **Supabase → Storage → proofs** shows the photos. **Table Editor** shows the data. **Usage** shows how much of the free plan you've used.
+- **cron-job.org → History** shows whether the jobs are running.
 - **PawPact → Me → Metrics dashboard** shows the success metrics and guardrails.
+
+### Alternative: Railway
+
+If you later pay for Railway Hobby (about $5 a month), the same code runs there with no changes: deploy from GitHub, add PostgreSQL, attach a volume at `/data`, and set `DATABASE_URL=${{Postgres.DATABASE_URL}}`. The app stays awake on its own there, so no scheduler is needed.
 
 ---
 
@@ -159,8 +169,10 @@ Push to GitHub and Railway redeploys on its own.
 
 **Which guardrail worries you most?** Notification fatigue. Friend notifications drive return visits, but too many lead to muting, which kills the loop. That's why there's a cap of 3 friend pushes an hour, reminders only when needed, mute per pack, and a mute-rate guardrail at 15%.
 
-**How would you scale this?** Move photos to object storage (S3 or Cloudflare R2) with signed URLs, move jobs to a separate worker with a queue, cache leaderboards, and add a native app if iPhone push adoption stays low.
+**How would you scale this?** Serve photos straight from storage with signed URLs instead of through the app, move jobs to a proper worker with a queue, cache leaderboards, and add a native app if iPhone push adoption stays low.
 
 **What did you learn from testing?** A real bug came from browser time zone names (`Asia/Calcutta`) that the database didn't recognise. In an FDE role, it's exactly the kind of environment detail that breaks a customer deployment, so the fix was a normalisation layer, not a one-off patch.
+
+**Why not pay $5 for one host?** I could have, but working within a $0 budget is a realistic constraint. Each free service has a gap (sleeping, no disk, database pausing), and the design covers each gap with another service. Explaining those trade-offs is part of the job.
 
 **How is it FDE work if it's a consumer app?** I treated the friend group as a customer: discovery, a configurable product instead of custom code, secrets and environment setup, observability, a pilot with exit criteria, and a runbook for when things break.

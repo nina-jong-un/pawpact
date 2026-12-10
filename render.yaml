@@ -1,0 +1,23 @@
+# Render Blueprint: New → Blueprint → pick this repo. Render asks for the values marked sync: false.
+services:
+  - type: web
+    name: pawpact
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: DATABASE_URL        # Supabase → Connect → Session pooler connection string
+        sync: false
+      - key: SUPABASE_URL        # Supabase → Project Settings → Data API → Project URL
+        sync: false
+      - key: SUPABASE_SECRET_KEY # Supabase → Project Settings → API Keys → Secret key
+        sync: false
+      - key: CRON_SECRET         # random value; the scheduler sends it to /api/cron
+        generateValue: true

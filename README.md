@@ -2,7 +2,7 @@
 
 PawPact is a mobile-first web app where a group of friends sets shared goals (study, gym, running), **logs every session with a photo taken on the spot**, and competes on a weekly leaderboard. A daily reminder brings you back before the day ends, and you get a notification when a friend checks in. Two original mascots keep it cute: Miso the cat and Biscuit the dog.
 
-**Live app:** _add your Railway URL here_ · **Clickable prototype:** [docs/prototype.html](docs/prototype.html) (open it in a browser, sample data) · **Full PRD:** [docs/PRD.md](docs/PRD.md)
+**Live app:** _add your Render URL here_ · **Clickable prototype:** [docs/prototype.html](docs/prototype.html) (open it in a browser, sample data) · **Full PRD:** [docs/PRD.md](docs/PRD.md)
 
 <p>
 <img src="docs/images/home.png" width="24%" alt="Home screen">
@@ -56,6 +56,7 @@ Friends often make a pact in a group chat ("let's all study every day"). It fade
 | App opens from a friend's notification | 25% | Proof upload failure rate | > 2% |
 | Reactions per check-in | 1.5 | p75 time to log a check-in | > 45 s |
 | | | p95 API latency · reminder lateness | > 800 ms · > 20 min |
+| | | Hosting cost | any paid usage |
 | | | Privacy incidents | > 0 |
 
 Every metric is a SQL query over the app's own tables plus an `events` table. The **Metrics** page in the app (admin only) shows them live with green, amber and red status:
@@ -69,7 +70,8 @@ I treated a friend group as a customer deployment:
 - **Discovery first:** the 4 problems above came from asking why past group-chat pacts failed.
 - **Data model before UI:** tables were defined first, and every metric is a query over them.
 - **Configuration, not code:** goals, cadences, caps, points and reminder times are data the pack owner edits, so a new pack with new habits needs no deploy.
-- **Secrets in the platform:** the database URL lives in Railway variables, never in the repo. The session secret and push keys are generated on first start and stored in the database, and photos go to the attached volume automatically, so setup is two variables.
+- **Secrets in the platform:** database and storage keys live in Render's environment variables, never in the repo. The session secret and push keys are generated on first start and stored in the database, and the photo bucket creates itself, so setup is three pasted values.
+- **Designing around constraints:** a $0 budget meant a host that sleeps. Instead of paying, the reminder job became an authenticated endpoint that an external scheduler calls, which also keeps the free database from pausing.
 - **Observability:** `/health` endpoint, structured events, the Metrics page and guardrail thresholds.
 - **Pilot with exit criteria:** an 8-week rollout plan with go/no-go metrics (see the PRD).
 
@@ -80,14 +82,14 @@ I treated a friend group as a customer deployment:
 | Part | Choice | Why |
 | --- | --- | --- |
 | Server | Node.js + Express | One small service, quick to read and explain |
-| Database | PostgreSQL | Relational data (users, packs, check-ins); leaderboards and metrics are SQL |
-| Photos | Railway volume mounted at `/data` | Persistent disk next to the app; photos are compressed on the phone to about 150 KB |
+| Database | PostgreSQL on Supabase (free) | Relational data (users, packs, check-ins); leaderboards and metrics are SQL |
+| Photos | Supabase Storage (private bucket) | Free 1 GB; photos are compressed on the phone to about 150 KB, so it holds about 6,000 check-ins. A local disk or Railway volume also works |
 | Front end | One HTML page with vanilla JavaScript and a service worker | No build step; installable as an app; works offline-ish |
 | Push | Web Push (VAPID) with the `web-push` library | Free, standard, no third-party service |
-| Jobs | In-process timer every 5 minutes | Reminders and the weekly winner announcement; no separate cron service needed |
-| Hosting | Railway | Postgres, a persistent volume and an always-on app in one project. Render's free tier deletes the database after 30 days, has no disk for photos and sleeps after 15 minutes, which would make reminders late |
+| Jobs | `/api/cron`, called every 5 minutes by cron-job.org (free) | Sends reminders and the weekly winner announcement. The call also wakes the free Render app and keeps the Supabase project active |
+| Hosting | Render free web service | $0. Its limits (sleeps after 15 minutes idle, no disk, free database deleted after 30 days) are covered by Supabase for data and photos and an external scheduler that keeps it awake. The repo also runs on Railway (`railway.json`) if you prefer a paid always-on host |
 
-Photos are private: they're only served through an authenticated route that checks pack membership.
+Photos are private: the bucket isn't public, and photos are only served through an authenticated route that checks pack membership.
 
 ## Data model
 
@@ -105,9 +107,9 @@ npm test                    # scoring rules unit tests
 npm run build:prototype     # rebuilds docs/prototype.html from the real front end + sample data
 ```
 
-## Deploy on Railway
+## Deploy for free (Render + Supabase + cron-job.org)
 
-See [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md#part-4-deploying-on-railway) for the step-by-step guide. In short: create a project from this GitHub repo, add PostgreSQL, attach a volume at `/data`, set `DATABASE_URL=${{Postgres.DATABASE_URL}}` and `NODE_ENV=production`, then generate a domain. Session and push keys are generated on first start and kept in the database.
+See [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md#part-4-deploying-for-free) for the step-by-step guide. In short: create a Supabase project, deploy this repo on Render as a Blueprint (`render.yaml`) with `DATABASE_URL`, `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, then point a cron-job.org job at `/api/cron?key=CRON_SECRET` every 5 minutes. Tables, the photo bucket, the session secret and push keys all set themselves up on first start.
 
 ## Project layout
 
@@ -115,7 +117,8 @@ See [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md#part-4-deploying-on-railway) for t
 src/server.js     API routes, auth, uploads, notifications
 src/packs.js      leaderboard, streaks, week boundaries
 src/scoring.js    points, caps, streak bonus (unit tested)
-src/jobs.js       reminders and weekly winner
+src/jobs.js       reminders and weekly winner (run via /api/cron)
+src/storage.js    photo storage: Supabase Storage or local disk
 src/metrics.js    success metrics and guardrails
 src/schema.sql    database tables
 public/           the app: index.html, app.js, styles.css, mascots.js, sw.js

@@ -2,12 +2,16 @@ const fs = require('fs');
 const path = require('path');
 const { Pool } = require('pg');
 
+const url = process.env.DATABASE_URL || 'postgres://localhost:5432/pawpact';
+// Supabase (and most hosted databases) require SSL; Railway's private network and local Postgres don't.
+const needsSsl = process.env.PGSSL === 'true' || (process.env.PGSSL !== 'false' && /supabase\.(co|com)|pooler\./.test(url));
+
 const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgres://localhost:5432/pawpact',
-  // Railway's private network does not need SSL. Set PGSSL=true for hosts that do.
-  ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false,
-  max: 10,
+  connectionString: url,
+  ssl: needsSsl ? { rejectUnauthorized: false } : false,
+  max: Number(process.env.PG_POOL_MAX) || 5, // small: Supabase's free pooler allows a limited number of connections
 });
+pool.on('error', (err) => console.error('[db] idle client error', err.message));
 
 async function query(text, params) {
   return pool.query(text, params);
