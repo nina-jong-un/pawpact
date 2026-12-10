@@ -1,0 +1,597 @@
+const path = require('path');
+const fs = require('fs');
+const crypto = require('crypto');
+const express = require('express');
+const session = require('express-session');
+const PgSession = require('connect-pg-simple')(session);
+const bcrypt = require('bcryptjs');
+const multer = require('multer');
+
+const db = require('./db');
+const { initPush, getPublicKey, notify } = require('./push');
+const { leaderboard, streakFor, localToday } = require('./packs');
+const { pointsForCheckin, bonusForStreak } = require('./scoring');
+const { computeMetrics, latencyMiddleware } = require('./metrics');
+const { startJobs } = require('./jobs');
+
+const PORT = process.env.PORT || 3000;
+// Photos go to UPLOAD_DIR, or to the Railway volume if one is attached, or to ./uploads locally.
+const UPLOAD_DIR = process.env.UPLOAD_DIR
+  || (process.env.RAILWAY_VOLUME_MOUNT_PATH ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'uploads') : path.join(__dirname, '..', 'uploads'));
+const IS_PROD = process.env.NODE_ENV === 'production';
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const MAX_PHOTO_AGE_MIN = 15;
+const FLAGS_FOR_REVIEW = 2;
+const FRIEND_PUSH_PER_HOUR = 3;
+const REACTIONS = ['🔥', '💪', '👏', '😹', '🐶'];
+const GOAL_TEMPLATES = {
+  study: { name: 'Study', emoji: '📚', cadence: 'daily', target_per_period: 2, max_per_day: 3, points: 10 },
+  gym: { name: 'Gym or cardio', emoji: '🏋️', cadence: 'weekly', target_per_period: 4, max_per_day: 1, points: 15 },
+  run: { name: 'Run', emoji: '🏃', cadence: 'weekly', target_per_period: 3, max_per_day: 1, points: 15 },
+  read: { name: 'Read', emoji: '📖', cadence: 'daily', target_per_period: 1, max_per_day: 1, points: 10 },
+  water: { name: 'Drink water', emoji: '💧', cadence: 'daily', target_per_period: 1, max_per_day: 1, points: 5 },
+};
+
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
+const app = express();
+app.set('trust proxy', 1); // Railway terminates HTTPS at its proxy
+app.use(express.json({ limit: '100kb' }));
+app.use(latencyMiddleware);
+
+// Session secret: SESSION_SECRET if set, otherwise one generated once and kept in the database,
+// so logins survive restarts without extra setup. The middleware is created in main().
+let sessionMiddleware = null;
+async function initSessions() {
+  let secret = process.env.SESSION_SECRET;
+  if (!secret) {
+    await db.query("INSERT INTO app_settings (key, value) VALUES ('session_secret', $1) ON CONFLICT (key) DO NOTHING", [crypto.randomBytes(32).toString('hex')]);
+    secret = (await db.one("SELECT value FROM app_settings WHERE key = 'session_secret'")).value;
+  }
+  sessionMiddleware = session({
+    store: new PgSession({ pool: db.pool, createTableIfMissing: true }),
+    secret,
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 30 * 24 * 60 * 60 * 1000 },
+  });
+}
+app.use((req, res, next) => sessionMiddleware(req, res, next));
+
+// ---------- helpers ----------
+
+class HttpError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+const fail = (status, message) => { throw new HttpError(status, message); };
+
+function requireUser(req, res, next) {
+  if (!req.session.userId) return res.status(401).json({ error: 'Please log in' });
+  next();
+}
+
+async function membership(packId, userId) {
+  const m = await db.one(
+    `SELECT p.*, m.role, m.muted FROM packs p JOIN pack_members m ON m.pack_id = p.id
+      WHERE p.id = $1 AND m.user_id = $2`, [packId, userId]);
+  if (!m) fail(404, 'Pack not found');
+  return m;
+}
+
+async function isAdmin(user) {
+  const list = (process.env.ADMIN_EMAILS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+  if (list.length) return list.includes(user.email.toLowerCase());
+  const first = await db.one('SELECT MIN(id) AS id FROM users');
+  return first && first.id === user.id; // default: whoever signed up first
+}
+
+// Postgres must understand the time zone (browsers sometimes report legacy names like Asia/Calcutta).
+const TZ_ALIASES = { 'Asia/Calcutta': 'Asia/Kolkata', 'Asia/Katmandu': 'Asia/Kathmandu', 'Asia/Saigon': 'Asia/Ho_Chi_Minh', 'Asia/Rangoon': 'Asia/Yangon', 'Europe/Kiev': 'Europe/Kyiv', 'America/Buenos_Aires': 'America/Argentina/Buenos_Aires' };
+let pgZones = new Set();
+async function loadTimezones() {
+  pgZones = new Set((await db.many('SELECT name FROM pg_timezone_names')).map((r) => r.name));
+}
+function normalizeTimezone(tz) {
+  if (typeof tz !== 'string' || !tz) return null;
+  if (pgZones.has(tz)) return tz;
+  const alias = TZ_ALIASES[tz];
+  return alias && pgZones.has(alias) ? alias : null;
+}
+
+function inviteCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from(crypto.randomBytes(6), (b) => alphabet[b % alphabet.length]).join('');
+}
+
+function publicUser(u) {
+  return {
+    id: u.id, email: u.email, display_name: u.display_name, avatar_kind: u.avatar_kind, avatar_color: u.avatar_color,
+    timezone: u.timezone, reminder_time: u.reminder_time ? u.reminder_time.slice(0, 5) : null,
+  };
+}
+
+// Simple in-memory limiter for login and sign-up (20 tries per 10 minutes per IP).
+const attempts = new Map();
+function authLimiter(req, res, next) {
+  const now = Date.now();
+  const list = (attempts.get(req.ip) || []).filter((t) => now - t < 10 * 60 * 1000);
+  list.push(now);
+  attempts.set(req.ip, list);
+  if (list.length > 20) return res.status(429).json({ error: 'Too many tries. Take a little cat nap and try again in a few minutes.' });
+  next();
+}
+
+async function joinPack(userId, code) {
+  const pack = await db.one('SELECT * FROM packs WHERE invite_code = $1', [String(code || '').trim().toUpperCase()]);
+  if (!pack) fail(404, "That invite code doesn't match any pack");
+  const count = await db.one('SELECT COUNT(*)::int AS c FROM pack_members WHERE pack_id = $1', [pack.id]);
+  const already = await db.one('SELECT 1 FROM pack_members WHERE pack_id = $1 AND user_id = $2', [pack.id, userId]);
+  if (already) return pack;
+  if (count.c >= 20) fail(400, 'This pack is full (20 members max)');
+  await db.query('INSERT INTO pack_members (pack_id, user_id) VALUES ($1, $2)', [pack.id, userId]);
+  await db.track(userId, 'pack_joined', { pack_id: pack.id });
+  const me = await db.one('SELECT display_name FROM users WHERE id = $1', [userId]);
+  const others = await db.many('SELECT user_id FROM pack_members WHERE pack_id = $1 AND user_id <> $2 AND NOT muted', [pack.id, userId]);
+  for (const o of others) {
+    await notify(o.user_id, 'member_joined', { title: `${me.display_name} joined ${pack.name} 🐾`, body: 'Say hi with a reaction on their first check-in!', url: '/#/leaderboard' });
+  }
+  return pack;
+}
+
+// ---------- health ----------
+
+app.get('/health', async (req, res) => {
+  try {
+    await db.query('SELECT 1');
+    res.json({ ok: true, db: 'up', uptime_s: Math.round(process.uptime()) });
+  } catch (err) {
+    res.status(503).json({ ok: false, db: 'down' });
+  }
+});
+
+// ---------- auth ----------
+
+app.post('/api/auth/signup', authLimiter, async (req, res) => {
+  const { email, password, display_name, avatar_kind, avatar_color, timezone, invite_code } = req.body || {};
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) fail(400, 'Please enter a valid email');
+  if (String(password || '').length < 8) fail(400, 'Password needs at least 8 characters');
+  const name = String(display_name || '').trim().slice(0, 30);
+  if (!name) fail(400, 'Pick a display name');
+  if (await db.one('SELECT 1 FROM users WHERE email = $1', [cleanEmail])) fail(409, 'That email already has an account. Try logging in.');
+  const hash = await bcrypt.hash(password, 10);
+  const user = await db.one(
+    `INSERT INTO users (email, password_hash, display_name, avatar_kind, avatar_color, timezone, reminder_time)
+     VALUES ($1, $2, $3, $4, $5, $6, '20:00') RETURNING *`,
+    [cleanEmail, hash, name, avatar_kind === 'dog' ? 'dog' : 'cat', String(avatar_color || 'peach').slice(0, 20), normalizeTimezone(timezone) || 'UTC']
+  );
+  req.session.userId = user.id;
+  await db.track(user.id, 'signup_completed', { via_invite: Boolean(invite_code) });
+  let joined = null;
+  if (invite_code) {
+    try { joined = await joinPack(user.id, invite_code); } catch { /* bad code: they can join later */ }
+  }
+  res.json({ user: publicUser(user), joined_pack_id: joined ? joined.id : null });
+});
+
+app.post('/api/auth/login', authLimiter, async (req, res) => {
+  const { email, password } = req.body || {};
+  const user = await db.one('SELECT * FROM users WHERE email = $1', [String(email || '').trim().toLowerCase()]);
+  if (!user || !(await bcrypt.compare(String(password || ''), user.password_hash))) fail(401, "Email or password doesn't match");
+  req.session.userId = user.id;
+  res.json({ user: publicUser(user) });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
+});
+
+// ---------- me ----------
+
+app.get('/api/me', requireUser, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!user) { req.session.destroy(() => {}); return res.status(401).json({ error: 'Please log in' }); }
+  const packs = await db.many(
+    `SELECT p.id, p.name, p.invite_code, p.timezone, m.role, m.muted FROM packs p
+       JOIN pack_members m ON m.pack_id = p.id WHERE m.user_id = $1 ORDER BY m.joined_at`, [user.id]);
+  const unread = await db.one('SELECT COUNT(*)::int AS c FROM notifications WHERE user_id = $1 AND read_at IS NULL', [user.id]);
+  if (req.query.open) await db.track(user.id, 'app_opened', { source: String(req.query.open).slice(0, 20) });
+  res.json({ user: publicUser(user), packs, unread: unread.c, is_admin: await isAdmin(user), vapid_public_key: getPublicKey() });
+});
+
+app.patch('/api/me', requireUser, async (req, res) => {
+  const b = req.body || {};
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  const name = b.display_name !== undefined ? String(b.display_name).trim().slice(0, 30) || user.display_name : user.display_name;
+  const kind = b.avatar_kind === 'dog' || b.avatar_kind === 'cat' ? b.avatar_kind : user.avatar_kind;
+  const color = b.avatar_color ? String(b.avatar_color).slice(0, 20) : user.avatar_color;
+  const tz = normalizeTimezone(b.timezone) || user.timezone;
+  let reminder = user.reminder_time;
+  if (b.reminder_time !== undefined) {
+    if (b.reminder_time === null || b.reminder_time === '') reminder = null;
+    else if (/^([01]\d|2[0-3]):[0-5]\d$/.test(b.reminder_time)) reminder = b.reminder_time;
+    else fail(400, 'Reminder time should look like 20:00');
+  }
+  const updated = await db.one(
+    `UPDATE users SET display_name = $2, avatar_kind = $3, avatar_color = $4, timezone = $5, reminder_time = $6,
+            last_reminded_on = CASE WHEN reminder_time IS DISTINCT FROM $6::time THEN NULL ELSE last_reminded_on END
+      WHERE id = $1 RETURNING *`,
+    [user.id, name, kind, color, tz, reminder]);
+  if (b.reminder_time !== undefined && reminder === null && user.reminder_time) await db.track(user.id, 'reminders_disabled');
+  res.json({ user: publicUser(updated) });
+});
+
+// ---------- packs ----------
+
+app.get('/api/goal-templates', (req, res) => res.json(GOAL_TEMPLATES));
+
+app.post('/api/packs', requireUser, async (req, res) => {
+  const { name, timezone, templates = [] } = req.body || {};
+  const packName = String(name || '').trim().slice(0, 40);
+  if (!packName) fail(400, 'Give your pack a name');
+  const user = await db.one('SELECT timezone FROM users WHERE id = $1', [req.session.userId]);
+  const pack = await db.tx(async (c) => {
+    let code = inviteCode();
+    while ((await c.query('SELECT 1 FROM packs WHERE invite_code = $1', [code])).rowCount) code = inviteCode();
+    const { rows: [p] } = await c.query(
+      'INSERT INTO packs (name, invite_code, owner_id, timezone, last_winner_week) VALUES ($1, $2, $3, $4, NULL) RETURNING *',
+      [packName, code, req.session.userId, normalizeTimezone(timezone) || user.timezone]);
+    await c.query("INSERT INTO pack_members (pack_id, user_id, role) VALUES ($1, $2, 'owner')", [p.id, req.session.userId]);
+    for (const key of templates) {
+      const t = GOAL_TEMPLATES[key];
+      if (!t) continue;
+      await c.query(
+        'INSERT INTO goals (pack_id, name, emoji, cadence, target_per_period, max_per_day, points) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [p.id, t.name, t.emoji, t.cadence, t.target_per_period, t.max_per_day, t.points]);
+    }
+    return p;
+  });
+  await db.track(req.session.userId, 'pack_created', { pack_id: pack.id, templates });
+  res.json({ pack });
+});
+
+app.post('/api/packs/join', requireUser, async (req, res) => {
+  const pack = await joinPack(req.session.userId, (req.body || {}).code);
+  res.json({ pack });
+});
+
+app.get('/api/invite/:code', async (req, res) => {
+  const pack = await db.one(
+    `SELECT p.name, (SELECT COUNT(*)::int FROM pack_members WHERE pack_id = p.id) AS members
+       FROM packs p WHERE invite_code = $1`, [String(req.params.code).toUpperCase()]);
+  if (!pack) fail(404, 'Invite not found');
+  res.json(pack);
+});
+
+app.get('/api/packs/:id', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  const today = await localToday(pack.timezone);
+  const goals = await db.many(
+    `SELECT g.*,
+            (SELECT COUNT(*)::int FROM checkins c WHERE c.goal_id = g.id AND c.user_id = $2 AND c.status <> 'removed'
+               AND (c.created_at AT TIME ZONE $3)::date = $4::date) AS my_today,
+            (SELECT COUNT(*)::int FROM checkins c WHERE c.goal_id = g.id AND c.user_id = $2 AND c.status <> 'removed'
+               AND c.created_at >= (date_trunc('week', now() AT TIME ZONE $3)) AT TIME ZONE $3) AS my_week
+       FROM goals g WHERE g.pack_id = $1 AND NOT g.archived ORDER BY g.id`,
+    [pack.id, req.session.userId, pack.timezone, today]);
+  const board = await leaderboard(pack, 'week');
+  const me = board.find((m) => m.id === req.session.userId);
+  res.json({
+    pack: { id: pack.id, name: pack.name, invite_code: pack.invite_code, timezone: pack.timezone, role: pack.role, muted: pack.muted, owner_id: pack.owner_id },
+    goals,
+    me: me || null,
+    leaderboard: board,
+  });
+});
+
+app.patch('/api/packs/:id/mute', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  const muted = Boolean((req.body || {}).muted);
+  await db.query('UPDATE pack_members SET muted = $3 WHERE pack_id = $1 AND user_id = $2', [pack.id, req.session.userId, muted]);
+  await db.track(req.session.userId, muted ? 'pack_muted' : 'pack_unmuted', { pack_id: pack.id });
+  res.json({ muted });
+});
+
+app.post('/api/packs/:id/leave', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  if (pack.role === 'owner') {
+    const next = await db.one(
+      'SELECT user_id FROM pack_members WHERE pack_id = $1 AND user_id <> $2 ORDER BY joined_at LIMIT 1', [pack.id, req.session.userId]);
+    if (next) {
+      await db.query("UPDATE pack_members SET role = 'owner' WHERE pack_id = $1 AND user_id = $2", [pack.id, next.user_id]);
+      await db.query('UPDATE packs SET owner_id = $2 WHERE id = $1', [pack.id, next.user_id]);
+    }
+  }
+  await db.query('DELETE FROM pack_members WHERE pack_id = $1 AND user_id = $2', [pack.id, req.session.userId]);
+  await db.track(req.session.userId, 'pack_left', { pack_id: pack.id });
+  res.json({ ok: true });
+});
+
+app.get('/api/packs/:id/leaderboard', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  const scope = ['week', 'last_week', 'all'].includes(req.query.scope) ? req.query.scope : 'week';
+  res.json({ scope, leaderboard: await leaderboard(pack, scope) });
+});
+
+// ---------- goals ----------
+
+app.post('/api/packs/:id/goals', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  if (pack.role !== 'owner') fail(403, 'Only the pack owner can add goals');
+  const b = req.body || {};
+  const name = String(b.name || '').trim().slice(0, 40);
+  if (!name) fail(400, 'Give the goal a name');
+  const int = (v, d, min, max) => Math.min(max, Math.max(min, parseInt(v, 10) || d));
+  const goal = await db.one(
+    `INSERT INTO goals (pack_id, name, emoji, cadence, target_per_period, max_per_day, points)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [pack.id, name, String(b.emoji || '⭐').slice(0, 8), b.cadence === 'weekly' ? 'weekly' : 'daily',
+      int(b.target_per_period, 1, 1, 50), int(b.max_per_day, 1, 1, 10), int(b.points, 10, 0, 100)]);
+  res.json({ goal });
+});
+
+app.patch('/api/goals/:id', requireUser, async (req, res) => {
+  const goal = await db.one('SELECT * FROM goals WHERE id = $1', [req.params.id]);
+  if (!goal) fail(404, 'Goal not found');
+  const pack = await membership(goal.pack_id, req.session.userId);
+  if (pack.role !== 'owner') fail(403, 'Only the pack owner can change goals');
+  const updated = await db.one('UPDATE goals SET archived = $2 WHERE id = $1 RETURNING *', [goal.id, Boolean((req.body || {}).archived)]);
+  res.json({ goal: updated });
+});
+
+// ---------- check-ins ----------
+
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_PHOTO_BYTES, files: 1 } });
+
+function sniffImage(buf) {
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf.length > 8 && buf.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'png';
+  if (buf.length > 12 && buf.slice(0, 4).toString() === 'RIFF' && buf.slice(8, 12).toString() === 'WEBP') return 'webp';
+  return null;
+}
+
+app.post('/api/checkins', requireUser, (req, res, next) => {
+  upload.single('photo')(req, res, async (err) => {
+    if (err) {
+      await db.track(req.session.userId, 'photo_upload_failed', { error: err.code || err.message });
+      return res.status(400).json({ error: err.code === 'LIMIT_FILE_SIZE' ? 'That photo is too big (5 MB max)' : 'Upload failed, please try again' });
+    }
+    next();
+  });
+}, async (req, res) => {
+  const userId = req.session.userId;
+  const b = req.body || {};
+  if (!req.file) fail(400, 'A proof photo is required 📸');
+  const ext = sniffImage(req.file.buffer);
+  if (!ext) { await db.track(userId, 'photo_upload_failed', { error: 'not_an_image' }); fail(400, "That file isn't a photo"); }
+  const capturedAt = Number(b.captured_at);
+  if (capturedAt && Date.now() - capturedAt > MAX_PHOTO_AGE_MIN * 60 * 1000) {
+    await db.track(userId, 'photo_rejected_old', { age_min: Math.round((Date.now() - capturedAt) / 60000) });
+    fail(400, `Proof has to be fresh: take a new photo (older than ${MAX_PHOTO_AGE_MIN} minutes isn't allowed)`);
+  }
+  const goal = await db.one('SELECT * FROM goals WHERE id = $1 AND NOT archived', [b.goal_id]);
+  if (!goal) fail(404, 'Goal not found');
+  const pack = await membership(goal.pack_id, userId);
+
+  const key = `${crypto.randomUUID()}.${ext}`;
+  fs.writeFileSync(path.join(UPLOAD_DIR, key), req.file.buffer);
+
+  const today = await localToday(pack.timezone);
+  const counts = await db.one(
+    `SELECT COUNT(*) FILTER (WHERE goal_id = $3)::int AS goal_today, COUNT(*)::int AS pack_today
+       FROM checkins WHERE user_id = $1 AND pack_id = $2 AND status <> 'removed'
+        AND (created_at AT TIME ZONE $4)::date = $5::date`,
+    [userId, pack.id, goal.id, pack.timezone, today]);
+  const points = pointsForCheckin(goal, counts.goal_today);
+  const duration = parseInt(b.duration_min, 10);
+  let checkin = await db.one(
+    `INSERT INTO checkins (goal_id, pack_id, user_id, photo_key, note, duration_min, points_awarded)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [goal.id, pack.id, userId, key, String(b.note || '').trim().slice(0, 140) || null,
+      Number.isFinite(duration) && duration > 0 ? Math.min(duration, 24 * 60) : null, points]);
+
+  const streak = await streakFor(userId, pack.id, pack.timezone);
+  const bonus = bonusForStreak(streak, counts.pack_today === 0);
+  if (bonus) checkin = await db.one('UPDATE checkins SET bonus_points = $2 WHERE id = $1 RETURNING *', [checkin.id, bonus]);
+
+  const secondsToPost = Number(b.started_at) ? Math.round((Date.now() - Number(b.started_at)) / 1000) : undefined;
+  await db.track(userId, 'checkin_posted', {
+    goal_id: goal.id, points, bonus, source: String(b.source || 'home').slice(0, 20),
+    ...(secondsToPost !== undefined && secondsToPost >= 0 && secondsToPost < 3600 ? { seconds_to_post: secondsToPost } : {}),
+  });
+
+  // Tell friends (guardrail: at most 3 friend pushes per person per hour; the rest go to the bell only)
+  const me = await db.one('SELECT display_name, avatar_kind FROM users WHERE id = $1', [userId]);
+  const friends = await db.many(
+    `SELECT m.user_id,
+            (SELECT COUNT(*)::int FROM notifications n WHERE n.user_id = m.user_id AND n.type = 'friend_checkin'
+               AND n.created_at > now() - interval '1 hour') AS recent
+       FROM pack_members m WHERE m.pack_id = $1 AND m.user_id <> $2 AND NOT m.muted`, [pack.id, userId]);
+  const mascot = me.avatar_kind === 'dog' ? '🐶' : '🐱';
+  for (const f of friends) {
+    await notify(f.user_id, 'friend_checkin', {
+      title: `${me.display_name} just logged ${goal.name} ${mascot}`,
+      body: `${goal.emoji} +${points + bonus} points${checkin.note ? ` · "${checkin.note}"` : ''}`,
+      url: `/#/feed?pack=${pack.id}&from=friend_push`,
+      push: f.recent < FRIEND_PUSH_PER_HOUR,
+      checkin_id: checkin.id,
+    });
+  }
+
+  res.json({ checkin, points, bonus, streak });
+});
+
+async function feedRows(packId, viewerId, beforeId, checkinId) {
+  return db.many(
+    `SELECT c.id, c.goal_id, c.user_id, c.note, c.duration_min, c.points_awarded, c.bonus_points, c.status, c.created_at,
+            '/api/photos/' || c.id AS photo_url, u.display_name, u.avatar_kind, u.avatar_color, g.name AS goal_name, g.emoji AS goal_emoji,
+            COALESCE((SELECT json_object_agg(emoji, n) FROM (SELECT emoji, COUNT(*)::int AS n FROM reactions r WHERE r.checkin_id = c.id GROUP BY emoji) x), '{}') AS reactions,
+            COALESCE((SELECT json_agg(emoji) FROM reactions r WHERE r.checkin_id = c.id AND r.user_id = $2), '[]') AS my_reactions,
+            (SELECT COUNT(*)::int FROM flags f WHERE f.checkin_id = c.id) AS flag_count,
+            EXISTS (SELECT 1 FROM flags f WHERE f.checkin_id = c.id AND f.user_id = $2) AS i_flagged
+       FROM checkins c JOIN users u ON u.id = c.user_id JOIN goals g ON g.id = c.goal_id
+      WHERE c.pack_id = $1 AND c.status <> 'removed' AND ($3::int IS NULL OR c.id < $3) AND ($4::int IS NULL OR c.id = $4)
+      ORDER BY c.id DESC LIMIT 20`,
+    [packId, viewerId, beforeId || null, checkinId || null]);
+}
+
+app.get('/api/packs/:id/feed', requireUser, async (req, res) => {
+  const pack = await membership(req.params.id, req.session.userId);
+  res.json({ items: await feedRows(pack.id, req.session.userId, parseInt(req.query.before, 10) || null) });
+});
+
+async function loadCheckin(id, userId) {
+  const c = await db.one('SELECT * FROM checkins WHERE id = $1', [id]);
+  if (!c) fail(404, 'Check-in not found');
+  const pack = await membership(c.pack_id, userId);
+  return { c, pack };
+}
+
+app.post('/api/checkins/:id/react', requireUser, async (req, res) => {
+  const { c } = await loadCheckin(req.params.id, req.session.userId);
+  const emoji = (req.body || {}).emoji;
+  if (!REACTIONS.includes(emoji)) fail(400, 'Unknown reaction');
+  const del = await db.query('DELETE FROM reactions WHERE checkin_id = $1 AND user_id = $2 AND emoji = $3', [c.id, req.session.userId, emoji]);
+  if (!del.rowCount) {
+    await db.query('INSERT INTO reactions (checkin_id, user_id, emoji) VALUES ($1, $2, $3)', [c.id, req.session.userId, emoji]);
+    await db.track(req.session.userId, 'reaction_added', { checkin_id: c.id, emoji });
+  }
+  const [item] = await feedRows(c.pack_id, req.session.userId, null, c.id);
+  res.json({ item });
+});
+
+app.post('/api/checkins/:id/flag', requireUser, async (req, res) => {
+  const { c, pack } = await loadCheckin(req.params.id, req.session.userId);
+  if (c.user_id === req.session.userId) fail(400, "You can't flag your own check-in");
+  if (c.status !== 'ok') fail(400, 'This check-in is already under review');
+  await db.query('INSERT INTO flags (checkin_id, user_id, reason) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING',
+    [c.id, req.session.userId, String((req.body || {}).reason || '').slice(0, 140) || null]);
+  await db.track(req.session.userId, 'checkin_flagged', { checkin_id: c.id });
+  const { n } = await db.one('SELECT COUNT(*)::int AS n FROM flags WHERE checkin_id = $1', [c.id]);
+  if (n >= FLAGS_FOR_REVIEW) {
+    await db.query("UPDATE checkins SET status = 'under_review' WHERE id = $1", [c.id]);
+    await notify(c.user_id, 'checkin_flagged', {
+      title: `${n} friends think your proof is sus 🤔`,
+      body: 'Your points are on hold until the pack owner reviews it. You can post a clearer photo.',
+      url: `/#/feed?pack=${c.pack_id}`,
+    });
+    if (pack.owner_id !== c.user_id) {
+      await notify(pack.owner_id, 'review_needed', { title: 'A check-in needs your review 🕵️', body: 'Open the feed to clear it or remove it.', url: `/#/feed?pack=${c.pack_id}` });
+    }
+  }
+  const [item] = await feedRows(c.pack_id, req.session.userId, null, c.id);
+  res.json({ item });
+});
+
+app.post('/api/checkins/:id/resolve', requireUser, async (req, res) => {
+  const { c, pack } = await loadCheckin(req.params.id, req.session.userId);
+  if (pack.role !== 'owner') fail(403, 'Only the pack owner can resolve a review');
+  if (c.user_id === req.session.userId) fail(400, "You can't review your own check-in. Ask another member to take over as owner.");
+  const outcome = (req.body || {}).outcome === 'removed' ? 'removed' : 'cleared';
+  await db.query('UPDATE checkins SET status = $2 WHERE id = $1', [c.id, outcome === 'removed' ? 'removed' : 'ok']);
+  if (outcome === 'cleared') await db.query('DELETE FROM flags WHERE checkin_id = $1', [c.id]);
+  await db.track(req.session.userId, 'flag_resolved', { checkin_id: c.id, outcome });
+  await notify(c.user_id, 'review_result', {
+    title: outcome === 'cleared' ? 'Your check-in was cleared ✅' : 'Your check-in was removed',
+    body: outcome === 'cleared' ? 'Points restored. Biscuit believed in you 🐶' : 'Points removed. Fresh proof next time!',
+    url: `/#/feed?pack=${c.pack_id}`,
+  });
+  res.json({ ok: true, outcome });
+});
+
+app.delete('/api/checkins/:id', requireUser, async (req, res) => {
+  const { c } = await loadCheckin(req.params.id, req.session.userId);
+  if (c.user_id !== req.session.userId) fail(403, 'You can only delete your own check-ins');
+  await db.query('DELETE FROM checkins WHERE id = $1', [c.id]);
+  fs.rm(path.join(UPLOAD_DIR, c.photo_key), { force: true }, () => {});
+  res.json({ ok: true });
+});
+
+// Photos are private: only members of the check-in's pack can load them.
+app.get('/api/photos/:id', requireUser, async (req, res) => {
+  const c = await db.one(
+    `SELECT c.photo_key FROM checkins c JOIN pack_members m ON m.pack_id = c.pack_id AND m.user_id = $2
+      WHERE c.id = $1 AND c.status <> 'removed'`, [req.params.id, req.session.userId]);
+  if (!c) return res.status(404).end();
+  res.set('Cache-Control', 'private, max-age=86400');
+  res.sendFile(path.join(UPLOAD_DIR, c.photo_key));
+});
+
+// ---------- notifications and push ----------
+
+app.get('/api/notifications', requireUser, async (req, res) => {
+  const items = await db.many('SELECT id, type, payload, read_at, created_at FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 50', [req.session.userId]);
+  res.json({ items });
+});
+
+app.post('/api/notifications/read', requireUser, async (req, res) => {
+  await db.query('UPDATE notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL', [req.session.userId]);
+  res.json({ ok: true });
+});
+
+app.post('/api/push/subscribe', requireUser, async (req, res) => {
+  const sub = req.body || {};
+  if (!sub.endpoint || !sub.keys) fail(400, 'Invalid subscription');
+  await db.query(
+    `INSERT INTO push_subscriptions (user_id, endpoint, keys) VALUES ($1, $2, $3)
+     ON CONFLICT (endpoint) DO UPDATE SET user_id = EXCLUDED.user_id, keys = EXCLUDED.keys`,
+    [req.session.userId, sub.endpoint, sub.keys]);
+  await db.track(req.session.userId, 'push_enabled');
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', requireUser, async (req, res) => {
+  await db.query('DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2', [req.session.userId, (req.body || {}).endpoint]);
+  await db.track(req.session.userId, 'push_disabled');
+  res.json({ ok: true });
+});
+
+// Client-side product events (only a known list is accepted)
+const CLIENT_EVENTS = new Set(['checkin_started', 'photo_upload_failed', 'camera_denied', 'install_prompt_shown']);
+app.post('/api/events', requireUser, async (req, res) => {
+  const { name, properties } = req.body || {};
+  if (!CLIENT_EVENTS.has(name)) fail(400, 'Unknown event');
+  await db.track(req.session.userId, name, typeof properties === 'object' && properties ? properties : {});
+  res.json({ ok: true });
+});
+
+// ---------- admin ----------
+
+app.get('/api/admin/metrics', requireUser, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!(await isAdmin(user))) fail(403, 'Admins only');
+  res.json(await computeMetrics(UPLOAD_DIR));
+});
+
+// ---------- static app ----------
+
+app.use(express.static(path.join(__dirname, '..', 'public'), {
+  setHeaders: (res, file) => { if (file.endsWith('sw.js')) res.set('Cache-Control', 'no-cache'); },
+}));
+app.get('/{*splat}', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next();
+  res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
+});
+
+app.use((req, res) => res.status(404).json({ error: 'Not found' }));
+// eslint-disable-next-line no-unused-vars
+app.use((err, req, res, next) => {
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message });
+  console.error(err);
+  res.status(500).json({ error: 'Something went wrong. Miso knocked something off the table 🐱' });
+});
+
+async function main() {
+  await db.migrate();
+  await loadTimezones();
+  await initSessions();
+  await initPush();
+  if (process.env.DISABLE_JOBS !== 'true') startJobs();
+  app.listen(PORT, () => console.log(`🐾 PawPact listening on :${PORT} · photos in ${UPLOAD_DIR}`));
+}
+
+if (require.main === module) {
+  main().catch((err) => { console.error(err); process.exit(1); });
+}
+
+module.exports = { app, main };
