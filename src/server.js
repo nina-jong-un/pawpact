@@ -570,9 +570,14 @@ app.get('/api/admin/metrics', requireUser, async (req, res) => {
 // On hosts that sleep when idle (Render free), a free scheduler such as cron-job.org calls this
 // every 5 minutes. That wakes the app, sends due reminders and keeps the database active.
 app.all('/api/cron', async (req, res) => {
-  const secret = process.env.CRON_SECRET;
-  const given = req.get('x-cron-secret') || req.query.key;
-  if (!secret || given !== secret) return res.status(401).json({ error: 'Bad cron key' });
+  // Tolerate copy-paste slips: stray spaces, and "+" in the key arriving as a space in a URL.
+  const clean = (v) => String(v || '').trim().replace(/ /g, '+');
+  const secret = clean(process.env.CRON_SECRET);
+  const given = clean(req.get('x-cron-secret') || req.query.key);
+  if (!secret || given !== secret) {
+    console.warn(`[cron] rejected: key ${given ? `of length ${given.length}` : 'missing'} (expected length ${secret.length})`);
+    return res.status(401).json({ error: 'Bad cron key. Copy CRON_SECRET from Render → Environment into the URL after ?key=' });
+  }
   const reminders = await sendReminders();
   const winners = await announceWinners();
   res.json({ ok: true, reminders, winners, at: new Date().toISOString() });
