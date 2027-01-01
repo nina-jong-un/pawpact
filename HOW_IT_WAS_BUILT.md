@@ -98,7 +98,7 @@ Render's free database wasn't used because it's deleted after 30 days. One trade
 ### Step 2: Create the Supabase project (database + photo storage)
 
 1. Go to [supabase.com](https://supabase.com) → **Start your project** → sign in with GitHub.
-2. Click **New project**. Name it `pawpact`, click **Generate a password** and **copy it somewhere safe**, and pick the region closest to you (for India: Mumbai, `ap-south-1`). Click **Create new project** and wait about 2 minutes.
+2. Click **New project**. Name it `pawpact`, click **Generate a password** and **copy it somewhere safe**, and pick **Singapore** as the region (click "Need a specific region?"), the same region the app runs in on Render. Click **Create new project** and wait about 2 minutes.
 3. Copy the **database connection string**: click **Connect** at the top of the project → **Connection string** → under **Session pooler**, copy the string. It looks like `postgresql://postgres.abcd…:[YOUR-PASSWORD]@aws-0-ap-south-1.pooler.supabase.com:5432/postgres`. Replace `[YOUR-PASSWORD]` with the password from step 2 (no square brackets). Use the **Session pooler**, not "Direct connection": Render can't reach the direct one.
 4. Copy the **Project URL**: **Project Settings** → **Data API** (or the **Connect** dialog). It looks like `https://abcd….supabase.co`.
 5. Copy the **secret key**: **Project Settings** → **API Keys** → under **Secret keys**, reveal and copy the key that starts with `sb_secret_`. Never share it or put it in GitHub.

@@ -4,6 +4,7 @@ services:
     name: pawpact
     runtime: node
     plan: free
+    region: singapore    # closest Render region to India; keep Supabase in Singapore too
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /health
