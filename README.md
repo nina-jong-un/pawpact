@@ -2,7 +2,7 @@
 
 PawPact is a mobile-first web app where a group of friends sets shared goals (study, gym, running), **logs every session with a photo taken on the spot**, and competes on a weekly leaderboard. A daily reminder brings you back before the day ends, and you get a notification when a friend checks in. Two original mascots keep it cute: Miso the cat and Biscuit the dog.
 
-**Live app:** _add your Render URL here_ · **Clickable prototype:** [docs/prototype.html](docs/prototype.html) (open it in a browser, sample data) · **Full PRD:** [docs/PRD.md](docs/PRD.md)
+**Live app:** [pawpact-hqgu.onrender.com](https://pawpact-hqgu.onrender.com) (free plan, so the first load after a quiet spell can take up to a minute) · **Clickable prototype:** [docs/prototype.html](docs/prototype.html) (open it in a browser, sample data) · **Full PRD:** [docs/PRD.md](docs/PRD.md)
 
 <p>
 <img src="docs/images/home.png" width="24%" alt="Home screen">
