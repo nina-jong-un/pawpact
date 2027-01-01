@@ -5,7 +5,13 @@
 const fs = require('fs');
 const path = require('path');
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+// Keep only the origin: people often paste the Data API URL (https://xxxx.supabase.co/rest/v1/) instead of the project URL.
+function projectOrigin(raw) {
+  const v = String(raw || '').trim();
+  if (!v) return '';
+  try { return new URL(/^https?:\/\//.test(v) ? v : `https://${v}`).origin; } catch { return v.replace(/\/+$/, ''); }
+}
+const SUPABASE_URL = projectOrigin(process.env.SUPABASE_URL);
 const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
 const BUCKET = process.env.SUPABASE_BUCKET || 'proofs';
 const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
