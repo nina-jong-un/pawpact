@@ -1,5 +1,6 @@
 const webpush = require('web-push');
 const db = require('./db');
+const { sendEmail, esc } = require('./email');
 
 let publicKey = null;
 
@@ -43,10 +44,30 @@ async function sendPush(userId, payload) {
 }
 
 // Creates an in-app notification (the bell) and sends a push if the user has subscribed.
-async function notify(userId, type, { title, body, url = "/", push = true, ...extra }) {
+// Which notification types can also go out by email, and the user setting that controls each.
+const EMAIL_TYPES = {
+  friend_checkin: { setting: 'email_friends', cta: 'Cheer them on' },
+  reminder: { setting: 'email_reminders', cta: 'Log it now' },
+  weekly_winner: { setting: 'email_friends', cta: 'See the leaderboard' },
+  checkin_flagged: { setting: null, cta: 'Open the feed' },
+};
+
+// Creates an in-app notification (the bell), sends a push if the user has subscribed,
+// and sends an email for the types above if the user's settings allow it.
+async function notify(userId, type, { title, body, url = "/", push = true, email = true, ...extra }) {
   await db.query('INSERT INTO notifications (user_id, type, payload) VALUES ($1, $2, $3)', [userId, type, { title, body, url, ...extra }]);
   await db.track(userId, 'notification_sent', { type });
   if (push) sendPush(userId, { title, body, url, type }).catch((e) => console.error('[push]', e.message));
+  const rule = EMAIL_TYPES[type];
+  if (email && rule) {
+    const u = await db.one('SELECT email, display_name, email_verified, email_friends, email_reminders FROM users WHERE id = $1', [userId]);
+    if (u && u.email_verified && (!rule.setting || u[rule.setting])) {
+      sendEmail({
+        to: u.email, toName: u.display_name, subject: title, heading: title, body: esc(body),
+        cta: rule.cta, ctaPath: url, userId, kind: type,
+      }).catch((e) => console.error('[email]', e.message));
+    }
+  }
 }
 
 module.exports = { initPush, getPublicKey, notify };

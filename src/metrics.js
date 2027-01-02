@@ -120,6 +120,13 @@ async function computeMetrics() {
               FILTER (WHERE name = 'checkin_posted' AND properties ? 'seconds_to_post') AS p75_post
        FROM events WHERE created_at > ${W} AND name IN ('photo_upload_failed', 'checkin_posted')`
   );
+  const mail = await db.one(
+    `SELECT COUNT(*) FILTER (WHERE name = 'signup_completed') AS signups,
+            COUNT(*) FILTER (WHERE name = 'email_verified') AS verified,
+            COUNT(*) FILTER (WHERE name = 'email_sent') AS sent,
+            COUNT(*) FILTER (WHERE name = 'email_failed') AS failed
+       FROM events WHERE created_at > ${W}`
+  );
   const left = n((await db.one(`SELECT COUNT(*) AS c FROM events WHERE name = 'pack_left' AND created_at > ${W}`)).c);
 
   const northStar = active ? Math.round((okCheckins / active) * 10) / 10 : null;
@@ -135,6 +142,7 @@ async function computeMetrics() {
     { area: 'Reminders', name: 'Reminder conversion (check-in within 2h)', value: pct(n(reminder.converted), n(reminder.sent)), unit: '%', target: '≥ 30%', status: target(pct(n(reminder.converted), n(reminder.sent)), 30) },
     { area: 'Social', name: 'App opens from a friend notification', value: pct(n(opens.friend_opens), n(opens.opens)), unit: '%', target: '≥ 25%', status: target(pct(n(opens.friend_opens), n(opens.opens)), 25) },
     { area: 'Social', name: 'Reactions per check-in', value: allCheckins ? Math.round((reactions / allCheckins) * 10) / 10 : null, unit: '', target: '≥ 1.5', status: target(allCheckins ? reactions / allCheckins : null, 1.5) },
+    { area: 'Activation', name: 'Sign-ups that verified their email (7 days)', value: pct(n(mail.verified), n(mail.signups)), unit: '%', target: '≥ 85%', status: target(pct(n(mail.verified), n(mail.signups)), 85) },
     { area: 'Pack health', name: 'Packs with 3+ members logging this week', value: pct(activePacks, packs.length), unit: '%', target: '100%', status: target(pct(activePacks, packs.length), 100) },
   ];
 
@@ -147,6 +155,8 @@ async function computeMetrics() {
     { name: 'Time to log a check-in (p75)', value: uploads.p75_post === null ? null : Math.round(n(uploads.p75_post)), unit: ' s', threshold: '> 45 s', status: guard(uploads.p75_post === null ? null : n(uploads.p75_post), 45) },
     { name: 'API latency (p95, since last restart)', value: p95(), unit: ' ms', threshold: '> 800 ms', status: guard(p95(), 800) },
     { name: 'Reminder lateness (p95)', value: reminder.p95_late === null ? null : Math.round(n(reminder.p95_late)), unit: ' min', threshold: '> 20 min', status: guard(reminder.p95_late === null ? null : n(reminder.p95_late), 20) },
+    { name: 'Email send failures (7 days)', value: pct(n(mail.failed), n(mail.failed) + n(mail.sent)), unit: '%', threshold: '> 5%', status: guard(pct(n(mail.failed), n(mail.failed) + n(mail.sent)), 5) },
+    { name: 'Emails sent per member per day', value: members ? Math.round((n(mail.sent) / members / 7) * 10) / 10 : null, unit: '', threshold: '> 6', status: guard(members ? n(mail.sent) / members / 7 : null, 6) },
     { name: 'Members who left a pack (7 days)', value: pct(left, members), unit: '%', threshold: '> 5%', status: guard(pct(left, members), 5) },
     { name: 'Photo storage per member', value: members ? Math.round((storageMb / members) * 10) / 10 : null, unit: ' MB', threshold: '> 30 MB', status: guard(members ? storageMb / members : null, 30) },
     { name: 'Privacy incidents', value: null, unit: '', threshold: '> 0', status: 'manual', note: 'Photos are only served to pack members; track incidents by hand' },

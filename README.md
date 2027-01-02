@@ -24,13 +24,13 @@ Friends often make a pact in a group chat ("let's all study every day"). It fade
 
 | # | Ask | How PawPact handles it |
 | --- | --- | --- |
-| 1 | Friends log in to the app | Email and password accounts. Friends join a private "pack" (up to 20 people) through an invite link or a 6-letter code |
+| 1 | Friends log in to the app | Email and password accounts, confirmed with a 6-digit code sent by email. Friends join a private "pack" (up to 20 people) through an invite link or a 6-letter code |
 | 2 | Shared goals such as studying and gym | The pack owner sets goals from templates or custom ones: daily or N times a week, a daily scoring cap, and points |
 | 3 | Keep everyone accountable | Pack feed with every proof photo. Friends react, or tap **🤔 Sus?** on a doubtful one. Two flags put the check-in under review and hold its points |
 | 4 | Competition and leaderboards | Weekly leaderboard with a podium, streaks and goal completion %. Last week and all-time tabs. The winner gets a crown notification |
 | 5 | Every log needs photo proof | No photo, no check-in. Phones open the camera directly, laptops take a live webcam shot, and gallery uploads are off. Photos older than 15 minutes are rejected |
-| 6 | Reminders to log | A daily push at your chosen time, sent **only if** you still have an unmet goal that day |
-| 7 | Notifications when friends log | Push and an in-app bell, with mute per pack and a limit of 3 friend pushes an hour |
+| 6 | Reminders to log | A daily reminder by **email and push** at your chosen time (8 PM by default), sent **only if** you still have an unmet goal that day |
+| 7 | Notifications when friends log | Email, push and an in-app bell, with email on/off switches, mute per pack, and a limit of 3 friend alerts an hour |
 | 8 | Cute cat and dog look | Original pastel design with mascots drawn in SVG that react to your day: sleepy, normal, or celebrating |
 
 ## Key product decisions
@@ -41,6 +41,7 @@ Friends often make a pact in a group chat ("let's all study every day"). It fade
 - **Streaks count days with any check-in in the pack.** That is simple to explain and hard to argue about. A +5 bonus every 7 days rewards consistency over volume.
 - **Weekly reset.** Someone who joins late or has a bad week can still win next week. All-time scores live on a separate tab.
 - **Reminders only when needed.** No nagging if you've already met the day's goals. That protects the notification fatigue guardrail.
+- **Email as the dependable channel.** Browser push needs the right browser, permission prompts, and on iPhone an installed app, so many people never get it. Email reaches everyone, so it carries the sign-up code, reminders and friend check-ins, with push as a bonus.
 - **A web app you can install, not a native app.** One codebase that works on every phone. iPhone push needs "Add to Home Screen", so the app explains how.
 
 ## Success metrics and guardrails
@@ -56,6 +57,7 @@ Friends often make a pact in a group chat ("let's all study every day"). It fade
 | App opens from a friend's notification | 25% | Proof upload failure rate | > 2% |
 | Reactions per check-in | 1.5 | p75 time to log a check-in | > 45 s |
 | | | p95 API latency · reminder lateness | > 800 ms · > 20 min |
+| | | Email send failures | > 5% |
 | | | Hosting cost | any paid usage |
 | | | Privacy incidents | > 0 |
 
@@ -85,6 +87,7 @@ I treated a friend group as a customer deployment:
 | Database | PostgreSQL on Supabase (free) | Relational data (users, packs, check-ins); leaderboards and metrics are SQL |
 | Photos | Supabase Storage (private bucket) | Free 1 GB; photos are compressed on the phone to about 150 KB, so it holds about 6,000 check-ins. A local disk or Railway volume also works |
 | Front end | One HTML page with vanilla JavaScript and a service worker | No build step; installable as an app; works offline-ish |
+| Email | Brevo transactional API (free: 300 a day) | Render's free plan blocks email (SMTP) ports, so email goes over Brevo's HTTPS API. A daily cap keeps it under the free limit, and sign-up codes take priority |
 | Push | Web Push (VAPID) with the `web-push` library | Free, standard, no third-party service |
 | Jobs | `/api/cron`, called every 5 minutes by cron-job.org (free) | Sends reminders and the weekly winner announcement. The call also wakes the free Render app and keeps the Supabase project active |
 | Hosting | Render free web service | $0. Its limits (sleeps after 15 minutes idle, no disk, free database deleted after 30 days) are covered by Supabase for data and photos and an external scheduler that keeps it awake. The repo also runs on Railway (`railway.json`) if you prefer a paid always-on host |
@@ -109,7 +112,7 @@ npm run build:prototype     # rebuilds docs/prototype.html from the real front e
 
 ## Deploy for free (Render + Supabase + cron-job.org)
 
-See [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md#part-4-deploying-for-free) for the step-by-step guide. In short: create a Supabase project, deploy this repo on Render as a Blueprint (`render.yaml`) with `DATABASE_URL`, `SUPABASE_URL` and `SUPABASE_SECRET_KEY`, then point a cron-job.org job at `/api/cron?key=CRON_SECRET` every 5 minutes. Tables, the photo bucket, the session secret and push keys all set themselves up on first start.
+See [HOW_IT_WAS_BUILT.md](HOW_IT_WAS_BUILT.md#part-4-deploying-for-free) for the step-by-step guide. In short: create a Supabase project and a Brevo account, deploy this repo on Render as a Blueprint (`render.yaml`) with `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `BREVO_API_KEY` and `EMAIL_FROM`, then point a cron-job.org job at `/api/cron?key=CRON_SECRET` every 5 minutes. Tables, the photo bucket, the session secret and push keys all set themselves up on first start.
 
 ## Project layout
 
@@ -119,6 +122,7 @@ src/packs.js      leaderboard, streaks, week boundaries
 src/scoring.js    points, caps, streak bonus (unit tested)
 src/jobs.js       reminders and weekly winner (run via /api/cron)
 src/storage.js    photo storage: Supabase Storage or local disk
+src/email.js      sign-up codes and notification emails (Brevo API)
 src/metrics.js    success metrics and guardrails
 src/schema.sql    database tables
 public/           the app: index.html, app.js, styles.css, mascots.js, sw.js

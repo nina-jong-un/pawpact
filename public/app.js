@@ -52,7 +52,7 @@
     else if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
     const r = await fetch(url, opts);
     const data = await r.json().catch(() => ({}));
-    if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.status = r.status; throw e; }
+    if (!r.ok) { const e = new Error(data.error || 'Something went wrong'); e.status = r.status; e.needsVerification = data.needs_verification; throw e; }
     return data;
   }
   const track = (name, properties) => api('POST', '/api/events', { name, properties }).catch(() => {});
@@ -61,6 +61,7 @@
   async function loadMe(source) {
     const d = await api('GET', `/api/me${source ? `?open=${encodeURIComponent(source)}` : ''}`);
     S.me = d.user; S.packs = d.packs; S.unread = d.unread; S.isAdmin = d.is_admin; S.vapid = d.vapid_public_key;
+    S.needsVerify = Boolean(d.needs_verification); S.emailEnabled = d.email_enabled !== false;
     let saved = null;
     try { saved = Number(localStorage.getItem('pawpact.pack')); } catch { /* storage blocked */ }
     if (!S.packs.find((p) => p.id === S.packId)) {
@@ -121,6 +122,24 @@
         <button class="btn block">${su ? 'Create my account 🐾' : 'Log in'}</button>
       </form>
       ${DEMO ? '<p class="center small muted">Prototype: any email and password works.</p>' : ''}
+    </div>`;
+  }
+
+  // ---------- verify email (one-time code) ----------
+  function verifyView() {
+    return `<div class="app">
+      <div class="hero">
+        <div class="duo"><span class="wiggle">${M.svg(S.me.avatar_kind, S.me.avatar_color, 'happy')}</span></div>
+        <h1>Check your inbox 📬</h1>
+        <p class="muted">We sent a 6-digit code to <b>${esc(S.me.email)}</b>. It can take a minute, and it may land in spam or Promotions.</p>
+      </div>
+      <form class="card stack" data-form="verify">
+        ${S.error ? `<div class="error">${esc(S.error)}</div>` : ''}
+        <div><label>Your code</label><input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required placeholder="123456" style="font-size:1.6rem;letter-spacing:.35em;text-align:center"></div>
+        <button class="btn block">Verify email</button>
+      </form>
+      <p class="center"><button class="btn ghost" data-act="resendCode">Send a new code</button> · <button class="btn ghost" data-act="logout">Use a different email</button></p>
+      ${DEMO ? '<p class="center small muted">Prototype: any 6 digits work.</p>' : ''}
     </div>`;
   }
 
@@ -424,6 +443,13 @@
         <button class="btn block">Save</button>
       </form>
 
+      ${S.emailEnabled ? `<div class="card stack">
+        <h2>Email</h2>
+        <div class="row between"><span>Friend check-ins by email</span><button class="btn soft" data-act="emailToggle" data-key="email_friends">${u.email_friends ? '📧 On' : 'Off'}</button></div>
+        <div class="row between"><span>Daily reminder by email</span><button class="btn soft" data-act="emailToggle" data-key="email_reminders">${u.email_reminders ? '📧 On' : 'Off'}</button></div>
+        <p class="small muted" style="margin:0">Sent to ${esc(u.email)}. At most 3 friend emails an hour; reminders only if you haven't logged yet.</p>
+      </div>` : ''}
+
       <div class="card stack">
         <h2>Notifications</h2>
         <div class="row between"><span>Push on this device</span><button class="btn ${S.pushOn ? 'soft' : ''}" data-act="${S.pushOn ? 'pushOff' : 'pushOn'}">${S.pushOn ? 'Turn off' : 'Turn on'}</button></div>
@@ -553,6 +579,12 @@
     meColor: async (el) => { S.me = (await api('PATCH', '/api/me', { avatar_color: el.dataset.color })).user; keepForm(render); },
     reminderOff: async () => { S.me = (await api('PATCH', '/api/me', { reminder_time: null })).user; toast('Reminders off'); render(); },
     pushOn, pushOff,
+    emailToggle: async (el) => {
+      const k = el.dataset.key;
+      S.me = (await api('PATCH', '/api/me', { [k]: !S.me[k] })).user;
+      toast(S.me[k] ? '📧 Emails on' : 'Emails off'); render();
+    },
+    resendCode: async () => { await api('POST', '/api/auth/resend'); S.error = null; toast('📬 New code sent'); },
     mute: async () => {
       const muted = !S.pack.pack.muted;
       await api('PATCH', `/api/packs/${S.packId}/mute`, { muted });
@@ -602,6 +634,13 @@
       }
       await boot();
     },
+    verify: async (f) => {
+      const r = await api('POST', '/api/auth/verify', { code: new FormData(f).get('code') });
+      if (r.joined_pack_id) S.packId = r.joined_pack_id;
+      S.needsVerify = false;
+      toast('✅ Email verified. Welcome to PawPact!');
+      await boot();
+    },
     createPack: async (f) => {
       const { pack } = await api('POST', '/api/packs', { name: new FormData(f).get('name'), timezone: tzGuess(), templates: S.templates });
       S.packId = pack.id; await loadMe(); await loadPack(); go('#/');
@@ -634,7 +673,7 @@
     const btn = f.querySelector('button:not([type=button])');
     if (btn) btn.disabled = true;
     try { S.error = null; await forms[f.dataset.form](f); } catch (err) {
-      if (f.dataset.form === 'signup' || f.dataset.form === 'login') { S.error = err.message; keepForm(render); } else toast(err.message);
+      if (['signup', 'login', 'verify'].includes(f.dataset.form)) { S.error = err.message; keepForm(render); } else toast(err.message);
     } finally { if (btn && btn.isConnected) btn.disabled = false; }
   });
   document.addEventListener('change', async (e) => {
@@ -663,6 +702,7 @@
     const r = route();
     if (r.name !== 'log') { stopStream(); if (S.log && !S.log.blob) S.log = null; }
     if (!S.me) { $app.innerHTML = authView(); return; }
+    if (S.needsVerify) { $app.innerHTML = verifyView(); return; }
     if (r.name === 'welcome' || !S.packId) { $app.innerHTML = welcomeView(); return; }
     if (!S.pack) await loadPack();
     try {
@@ -688,6 +728,7 @@
       }
     } catch (err) {
       if (err.status === 401) { S.me = null; $app.innerHTML = authView(); return; }
+      if (err.needsVerification) { S.needsVerify = true; $app.innerHTML = verifyView(); return; }
       toast(err.message);
     }
     window.scrollTo(0, 0);
@@ -718,6 +759,7 @@
       history.replaceState(null, '', location.pathname + '#/');
     }
     S.pack = null;
+    S.error = null;
     render();
   }
 

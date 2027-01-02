@@ -20,5 +20,9 @@ services:
         sync: false
       - key: SUPABASE_SECRET_KEY # Supabase → Project Settings → API Keys → Secret key
         sync: false
+      - key: BREVO_API_KEY       # Brevo → SMTP & API → API Keys (for sign-up codes and email notifications)
+        sync: false
+      - key: EMAIL_FROM          # the sender address you verified in Brevo (e.g. your Gmail)
+        sync: false
       - key: CRON_SECRET         # random value; the scheduler sends it to /api/cron
         generateValue: true

@@ -13,6 +13,7 @@ const { pointsForCheckin, bonusForStreak } = require('./scoring');
 const { computeMetrics, latencyMiddleware } = require('./metrics');
 const { startJobs, sendReminders, announceWinners } = require('./jobs');
 const storage = require('./storage');
+const mailer = require('./email');
 
 const PORT = process.env.PORT || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
@@ -60,9 +61,40 @@ class HttpError extends Error {
 }
 const fail = (status, message) => { throw new HttpError(status, message); };
 
-function requireUser(req, res, next) {
+// Logged in AND email verified. requireLogin only checks the login (used by the verification routes).
+function requireLogin(req, res, next) {
   if (!req.session.userId) return res.status(401).json({ error: 'Please log in' });
   next();
+}
+async function requireUser(req, res, next) {
+  if (!req.session.userId) return res.status(401).json({ error: 'Please log in' });
+  if (req.session.verified === undefined) {
+    const u = await db.one('SELECT email_verified FROM users WHERE id = $1', [req.session.userId]);
+    if (!u) return res.status(401).json({ error: 'Please log in' });
+    req.session.verified = u.email_verified;
+  }
+  if (!req.session.verified) return res.status(403).json({ error: 'Please verify your email first', needs_verification: true });
+  next();
+}
+
+// ---------- email verification (one-time code) ----------
+const OTP_TTL_MIN = 10;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_SECONDS = 60;
+const hashOtp = (userId, code) => crypto.createHash('sha256').update(`${userId}:${code}`).digest('hex');
+
+async function sendOtp(user) {
+  const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+  await db.query(
+    `UPDATE users SET otp_hash = $2, otp_expires_at = now() + make_interval(mins => $3), otp_attempts = 0, otp_sent_at = now()
+      WHERE id = $1`, [user.id, hashOtp(user.id, code), OTP_TTL_MIN]);
+  await mailer.sendEmail({
+    to: user.email, toName: user.display_name, subject: `${code} is your PawPact code`,
+    heading: `Hi ${user.display_name}, here's your code`, big: code,
+    body: `Enter this code in PawPact to verify your email. It expires in ${OTP_TTL_MIN} minutes.<br><br>If you didn't sign up, you can ignore this email.`,
+    userId: user.id, kind: 'otp', priority: 'high',
+  });
+  await db.track(user.id, 'otp_sent');
 }
 
 async function membership(packId, userId) {
@@ -102,6 +134,7 @@ function publicUser(u) {
   return {
     id: u.id, email: u.email, display_name: u.display_name, avatar_kind: u.avatar_kind, avatar_color: u.avatar_color,
     timezone: u.timezone, reminder_time: u.reminder_time ? u.reminder_time.slice(0, 5) : null,
+    email_verified: u.email_verified, email_friends: u.email_friends, email_reminders: u.email_reminders,
   };
 }
 
@@ -155,18 +188,23 @@ app.post('/api/auth/signup', authLimiter, async (req, res) => {
   if (!name) fail(400, 'Pick a display name');
   if (await db.one('SELECT 1 FROM users WHERE email = $1', [cleanEmail])) fail(409, 'That email already has an account. Try logging in.');
   const hash = await bcrypt.hash(password, 10);
+  // With email configured, new accounts must confirm a one-time code before using the app.
   const user = await db.one(
-    `INSERT INTO users (email, password_hash, display_name, avatar_kind, avatar_color, timezone, reminder_time)
-     VALUES ($1, $2, $3, $4, $5, $6, '20:00') RETURNING *`,
-    [cleanEmail, hash, name, avatar_kind === 'dog' ? 'dog' : 'cat', String(avatar_color || 'peach').slice(0, 20), normalizeTimezone(timezone) || 'UTC']
+    `INSERT INTO users (email, password_hash, display_name, avatar_kind, avatar_color, timezone, reminder_time, email_verified)
+     VALUES ($1, $2, $3, $4, $5, $6, '20:00', $7) RETURNING *`,
+    [cleanEmail, hash, name, avatar_kind === 'dog' ? 'dog' : 'cat', String(avatar_color || 'peach').slice(0, 20), normalizeTimezone(timezone) || 'UTC', !mailer.ENABLED]
   );
   req.session.userId = user.id;
+  req.session.verified = user.email_verified;
   await db.track(user.id, 'signup_completed', { via_invite: Boolean(invite_code) });
   let joined = null;
-  if (invite_code) {
+  if (!user.email_verified) {
+    if (invite_code) req.session.pendingInvite = String(invite_code).trim().toUpperCase();
+    await sendOtp(user);
+  } else if (invite_code) {
     try { joined = await joinPack(user.id, invite_code); } catch { /* bad code: they can join later */ }
   }
-  res.json({ user: publicUser(user), joined_pack_id: joined ? joined.id : null });
+  res.json({ user: publicUser(user), joined_pack_id: joined ? joined.id : null, needs_verification: !user.email_verified });
 });
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
@@ -174,7 +212,45 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   const user = await db.one('SELECT * FROM users WHERE email = $1', [String(email || '').trim().toLowerCase()]);
   if (!user || !(await bcrypt.compare(String(password || ''), user.password_hash))) fail(401, "Email or password doesn't match");
   req.session.userId = user.id;
-  res.json({ user: publicUser(user) });
+  req.session.verified = user.email_verified;
+  if (!user.email_verified && (!user.otp_sent_at || Date.now() - new Date(user.otp_sent_at) > OTP_RESEND_SECONDS * 1000)) {
+    await sendOtp(user);
+  }
+  res.json({ user: publicUser(user), needs_verification: !user.email_verified });
+});
+
+app.post('/api/auth/verify', requireLogin, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!user) fail(401, 'Please log in');
+  if (user.email_verified) { req.session.verified = true; return res.json({ user: publicUser(user) }); }
+  const code = String((req.body || {}).code || '').replace(/\D/g, '');
+  if (!user.otp_hash || !user.otp_expires_at || new Date(user.otp_expires_at) < new Date()) fail(400, 'That code has expired. Tap "Send a new code".');
+  if (user.otp_attempts >= OTP_MAX_ATTEMPTS) fail(429, 'Too many wrong tries. Tap "Send a new code".');
+  if (hashOtp(user.id, code) !== user.otp_hash) {
+    await db.query('UPDATE users SET otp_attempts = otp_attempts + 1 WHERE id = $1', [user.id]);
+    await db.track(user.id, 'otp_failed');
+    fail(400, `That code doesn't match. ${OTP_MAX_ATTEMPTS - user.otp_attempts - 1} tries left.`);
+  }
+  const verified = await db.one(
+    'UPDATE users SET email_verified = true, otp_hash = NULL, otp_expires_at = NULL, otp_attempts = 0 WHERE id = $1 RETURNING *', [user.id]);
+  req.session.verified = true;
+  await db.track(user.id, 'email_verified');
+  let joined = null;
+  if (req.session.pendingInvite) {
+    try { joined = await joinPack(user.id, req.session.pendingInvite); } catch { /* bad code */ }
+    delete req.session.pendingInvite;
+  }
+  res.json({ user: publicUser(verified), joined_pack_id: joined ? joined.id : null });
+});
+
+app.post('/api/auth/resend', requireLogin, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!user) fail(401, 'Please log in');
+  if (user.email_verified) return res.json({ ok: true });
+  const wait = user.otp_sent_at ? OTP_RESEND_SECONDS - Math.floor((Date.now() - new Date(user.otp_sent_at)) / 1000) : 0;
+  if (wait > 0) fail(429, `Please wait ${wait} seconds before asking for a new code.`);
+  await sendOtp(user);
+  res.json({ ok: true });
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -183,15 +259,19 @@ app.post('/api/auth/logout', (req, res) => {
 
 // ---------- me ----------
 
-app.get('/api/me', requireUser, async (req, res) => {
+app.get('/api/me', requireLogin, async (req, res) => {
   const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
   if (!user) { req.session.destroy(() => {}); return res.status(401).json({ error: 'Please log in' }); }
   const packs = await db.many(
     `SELECT p.id, p.name, p.invite_code, p.timezone, m.role, m.muted FROM packs p
        JOIN pack_members m ON m.pack_id = p.id WHERE m.user_id = $1 ORDER BY m.joined_at`, [user.id]);
   const unread = await db.one('SELECT COUNT(*)::int AS c FROM notifications WHERE user_id = $1 AND read_at IS NULL', [user.id]);
-  if (req.query.open) await db.track(user.id, 'app_opened', { source: String(req.query.open).slice(0, 20) });
-  res.json({ user: publicUser(user), packs, unread: unread.c, is_admin: await isAdmin(user), vapid_public_key: getPublicKey() });
+  req.session.verified = user.email_verified;
+  if (req.query.open && user.email_verified) await db.track(user.id, 'app_opened', { source: String(req.query.open).slice(0, 20) });
+  res.json({
+    user: publicUser(user), packs: user.email_verified ? packs : [], unread: unread.c, is_admin: await isAdmin(user),
+    vapid_public_key: getPublicKey(), needs_verification: !user.email_verified, email_enabled: mailer.ENABLED,
+  });
 });
 
 app.patch('/api/me', requireUser, async (req, res) => {
@@ -207,11 +287,17 @@ app.patch('/api/me', requireUser, async (req, res) => {
     else if (/^([01]\d|2[0-3]):[0-5]\d$/.test(b.reminder_time)) reminder = b.reminder_time;
     else fail(400, 'Reminder time should look like 20:00');
   }
+  const emailFriends = typeof b.email_friends === 'boolean' ? b.email_friends : user.email_friends;
+  const emailReminders = typeof b.email_reminders === 'boolean' ? b.email_reminders : user.email_reminders;
   const updated = await db.one(
     `UPDATE users SET display_name = $2, avatar_kind = $3, avatar_color = $4, timezone = $5, reminder_time = $6,
-            last_reminded_on = CASE WHEN reminder_time IS DISTINCT FROM $6::time THEN NULL ELSE last_reminded_on END
+            last_reminded_on = CASE WHEN reminder_time IS DISTINCT FROM $6::time THEN NULL ELSE last_reminded_on END,
+            email_friends = $7, email_reminders = $8
       WHERE id = $1 RETURNING *`,
-    [user.id, name, kind, color, tz, reminder]);
+    [user.id, name, kind, color, tz, reminder, emailFriends, emailReminders]);
+  if (emailFriends !== user.email_friends || emailReminders !== user.email_reminders) {
+    await db.track(user.id, 'email_settings_changed', { email_friends: emailFriends, email_reminders: emailReminders });
+  }
   if (b.reminder_time !== undefined && reminder === null && user.reminder_time) await db.track(user.id, 'reminders_disabled');
   res.json({ user: publicUser(updated) });
 });
@@ -415,6 +501,7 @@ app.post('/api/checkins', requireUser, (req, res, next) => {
       body: `${goal.emoji} +${points + bonus} points${checkin.note ? ` · "${checkin.note}"` : ''}`,
       url: `/#/feed?pack=${pack.id}&from=friend_push`,
       push: f.recent < FRIEND_PUSH_PER_HOUR,
+      email: f.recent < FRIEND_PUSH_PER_HOUR,
       checkin_id: checkin.id,
     });
   }

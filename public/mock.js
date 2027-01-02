@@ -25,7 +25,7 @@
   }
 
   const users = [
-    { id: 1, display_name: 'You', email: 'you@example.com', avatar_kind: 'cat', avatar_color: 'peach', timezone: 'Asia/Kolkata', reminder_time: '20:00' },
+    { id: 1, display_name: 'You', email: 'you@example.com', avatar_kind: 'cat', avatar_color: 'peach', timezone: 'Asia/Kolkata', reminder_time: '20:00', email_verified: true, email_friends: true, email_reminders: true },
     { id: 2, display_name: 'Rohan', avatar_kind: 'dog', avatar_color: 'cocoa' },
     { id: 3, display_name: 'Meera', avatar_kind: 'cat', avatar_color: 'lilac' },
     { id: 4, display_name: 'Kabir', avatar_kind: 'dog', avatar_color: 'butter' },
@@ -68,6 +68,7 @@
   sus.flags = [2, 3]; sus.status = 'under_review';
 
   let loggedIn = false;
+  let verified = false;
   let notifications = [
     { id: 3, type: 'friend_checkin', payload: { title: 'Rohan just logged Gym or cardio 🐶', body: '🏋️ +15 points · "leg day 🦵"', url: '/#/feed?pack=1' }, read_at: null, created_at: new Date(now - 25 * 60000).toISOString() },
     { id: 2, type: 'review_needed', payload: { title: 'A check-in needs your review 🕵️', body: 'Open the feed to clear it or remove it.', url: '/#/feed?pack=1' }, read_at: null, created_at: new Date(now - 3 * 3600000).toISOString() },
@@ -122,20 +123,26 @@
   const routes = [
     ['GET', /^\/api\/me/, () => {
       if (!loggedIn) err(401, 'Please log in');
-      return { user: me(), packs: packs.map((p) => ({ ...p, role: 'owner' })), unread: notifications.filter((n) => !n.read_at).length, is_admin: true, vapid_public_key: 'demo' };
+      return { user: me(), packs: verified ? packs.map((p) => ({ ...p, role: 'owner' })) : [], unread: notifications.filter((n) => !n.read_at).length, is_admin: true, vapid_public_key: 'demo', needs_verification: !verified, email_enabled: true };
     }],
     ['POST', /^\/api\/auth\/(signup|login)$/, (m, body) => {
       if (body && body.display_name) me().display_name = body.display_name.slice(0, 30);
       if (body && body.avatar_kind) { me().avatar_kind = body.avatar_kind; me().avatar_color = body.avatar_color; }
       if (body && body.email) me().email = body.email;
       loggedIn = true;
-      return { user: me(), joined_pack_id: 1 };
+      return { user: me(), joined_pack_id: 1, needs_verification: !verified };
     }],
+    ['POST', /^\/api\/auth\/verify$/, (m, b) => {
+      if (!/^\d{6}$/.test(String(b.code || '').trim())) err(400, 'Enter the 6-digit code from the email');
+      verified = true; return { user: me(), joined_pack_id: 1 };
+    }],
+    ['POST', /^\/api\/auth\/resend$/, () => ({ ok: true })],
     ['POST', /^\/api\/auth\/logout$/, () => { loggedIn = false; return { ok: true }; }],
     ['GET', /^\/api\/invite\//, () => ({ name: pack().name, members: users.length })],
     ['PATCH', /^\/api\/me$/, (m, b) => {
       const u = me();
       ['display_name', 'avatar_kind', 'avatar_color', 'timezone'].forEach((k) => { if (b[k]) u[k] = b[k]; });
+      ['email_friends', 'email_reminders'].forEach((k) => { if (typeof b[k] === 'boolean') u[k] = b[k]; });
       if (b.reminder_time !== undefined) u.reminder_time = b.reminder_time;
       return { user: u };
     }],

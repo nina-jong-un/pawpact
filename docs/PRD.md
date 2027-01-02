@@ -83,6 +83,7 @@ P0 is required for the first release; P1 follows soon after.
 | ID | Area | Requirement | Acceptance criteria | Priority |
 | --- | --- | --- | --- | --- |
 | FR-1 | Accounts | Sign up and log in with email and password; sessions stay logged in for 30 days | Passwords are hashed (bcrypt); a wrong password shows a friendly error; logout works on every device | P0 |
+| FR-1.2 | Accounts | Verify the email with a 6-digit one-time code before using the app | Code expires in 10 minutes, 5 tries max, a new code at most once a minute; codes are stored hashed; invite links still work after verifying | P0 |
 | FR-1.1 | Accounts | Profile: display name, mascot avatar (cat or dog, colour), time zone, reminder time | Time zone is auto-detected and editable | P0 |
 | FR-2 | Packs | Create a pack, get an invite code and link; join by code or link | Joining by link after sign-up lands the user in the pack; a pack holds up to 20 people | P0 |
 | FR-2.1 | Packs | A user can belong to more than one pack | Pack switcher on the home screen | P1 |
@@ -94,8 +95,8 @@ P0 is required for the first release; P1 follows soon after.
 | FR-5.1 | Accountability | Any member can flag a check-in as "Sus?" | 2 flags from different members put it under review and hold its points; owner is notified | P1 |
 | FR-6 | Leaderboard | Weekly leaderboard by points, with streaks and per-goal completion % | Updates within 5 seconds of a check-in; resets weekly in the pack's time zone; all-time tab | P0 |
 | FR-6.1 | Streaks | A streak counts consecutive days (in the pack's time zone) with at least one verified check-in in the pack | A missed day resets to 0; today doesn't break the streak until it ends; +5 bonus points at every 7 days | P0 |
-| FR-7 | Reminders | Daily reminder at the user's chosen time if they have not met today's target | Sent as a push notification; never sent if already done; user can turn off | P0 |
-| FR-8 | Friend notifications | Notify pack members when someone checks in | Push notification plus in-app bell; users can mute per pack | P0 |
+| FR-7 | Reminders | Daily reminder at the user's chosen time (default 8 PM) if they have not met today's target | Sent by email and push; never sent if already done; user can turn email or reminders off | P0 |
+| FR-8 | Friend notifications | Notify pack members when someone checks in | Email, push and the in-app bell; users can mute per pack or turn off friend emails; at most 3 an hour per person | P0 |
 | FR-8.1 | Notifications | In-app notification list for people who haven't allowed push | Unread count on the bell icon | P0 |
 | FR-9 | Install | Installable as a home-screen app (PWA) | Required for push on iPhone (iOS 16.4+) | P0 |
 | FR-10 | Delight | Mascot reactions: Miso and Biscuit celebrate check-ins, streak milestones and leaderboard wins | Animations are short (under 1.5 s) and respect "reduce motion" | P1 |
@@ -134,7 +135,7 @@ These are the definitions people will argue about, so they are written down.
 | Check-in flagged | Owner of the check-in | Push + bell | "2 friends think your proof is sus 🤔" |
 | Weekly winner | Whole pack | Push + bell | "👑 Aanya won the week with 180 points" |
 
-Push uses the standard Web Push protocol (VAPID keys), so no third-party service is needed. A background job runs every 15 minutes to send reminders whose time has passed in each user's time zone.
+Email goes through Brevo's transactional API (free: 300 a day), because Render's free plan blocks SMTP. A daily cap of 280 keeps it free, and sign-up codes are always sent first. Push uses the standard Web Push protocol (VAPID keys). A background job runs every 15 minutes to send reminders whose time has passed in each user's time zone.
 
 ## Architecture (proposed)
 
@@ -155,6 +156,7 @@ The first choice was Railway (app, database and disk in one project), but its fr
 | Database | Supabase Postgres (free, 500 MB) | Pauses after a week of inactivity → the scheduled job touches it every 5 minutes |
 | Photo storage | Supabase Storage (free, 1 GB) | Render has no disk on free → photos go to a private bucket |
 | Reminders | cron-job.org (free) | Calls `/api/cron` with a secret key |
+| Email | Brevo (free, 300 a day) | Render blocks SMTP on free → send over Brevo's HTTPS API |
 
 Render's own free Postgres was ruled out because it's deleted 30 days after creation. If the budget allows later, Railway Hobby (about $5 a month) runs the same code with no scheduler.
 

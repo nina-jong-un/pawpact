@@ -87,6 +87,7 @@ The first plan was Railway (app, database and disk in one place), but its free t
 | Database | **Supabase** Postgres (500 MB) | Pauses after a week without activity → the scheduler touches it every 5 minutes |
 | Photos | **Supabase** Storage (1 GB, private bucket) | Plenty at about 150 KB a photo |
 | Reminders | **cron-job.org** | Calls `/api/cron` every 5 minutes |
+| Email | **Brevo** (300 emails a day) | Render's free plan blocks SMTP → send through Brevo's HTTPS API instead |
 
 Render's free database wasn't used because it's deleted after 30 days. One trade-off to mention in interviews: Render gives 750 free hours a month and one always-awake service uses about 744, so this setup has room for one app.
 
@@ -105,6 +106,14 @@ Render's free database wasn't used because it's deleted after 30 days. One trade
 
 You don't need to create tables or a storage bucket. The app does both on its first start.
 
+### Step 2b: Create a Brevo account (email)
+
+PawPact emails sign-up codes, friend check-ins and the daily reminder. Browser push alone proved unreliable (it needs permission prompts, a running browser, and on iPhone an installed app), so email is the dependable channel.
+
+1. Go to [brevo.com](https://www.brevo.com) → **Sign up free** and confirm your email. If it asks about your business, any simple answers are fine.
+2. Verify your sender address: **Settings** (or your name, top right) → **Senders, Domains & Dedicated IPs** → **Senders** → **Add a sender**. Enter `PawPact` as the name and your email (for example your Gmail), then click the link Brevo emails you.
+3. Create an API key: **SMTP & API** → **API Keys** → **Generate a new API key**. Name it `pawpact` and copy the key (starts with `xkeysib-`). Keep it private.
+
 ### Step 3: Deploy the app on Render
 
 1. Go to [render.com](https://render.com) → **Get Started** → sign up with GitHub.
@@ -113,6 +122,8 @@ You don't need to create tables or a storage bucket. The app does both on its fi
    - `DATABASE_URL`: the Session pooler string from Step 2.3, with your password in it
    - `SUPABASE_URL`: the Project URL from Step 2.4
    - `SUPABASE_SECRET_KEY`: the `sb_secret_…` key from Step 2.5
+   - `BREVO_API_KEY`: the `xkeysib-…` key from Step 2b
+   - `EMAIL_FROM`: the sender email you verified in Brevo
 4. Click **Apply** (or **Deploy Blueprint**). The first build takes 2 to 4 minutes.
 5. Open the service. Your link is at the top, like `https://pawpact-xxxx.onrender.com`. Visiting `/health` should show `{"ok":true,"db":"up"}`.
 6. In the service's **Environment** tab, copy the value of `CRON_SECRET` (Render made it for you). You need it in the next step.
@@ -172,6 +183,8 @@ Push to GitHub and Railway redeploys on its own.
 **How would you scale this?** Serve photos straight from storage with signed URLs instead of through the app, move jobs to a proper worker with a queue, cache leaderboards, and add a native app if iPhone push adoption stays low.
 
 **What did you learn from testing?** A real bug came from browser time zone names (`Asia/Calcutta`) that the database didn't recognise. In an FDE role, it's exactly the kind of environment detail that breaks a customer deployment, so the fix was a normalisation layer, not a one-off patch.
+
+**Why add email when you had push?** Push looked done in testing but failed for real users: it needs a permission prompt, a running browser, and on iPhone an installed web app. Email reaches everyone. That's a good example of testing with real users beating testing on my own machine. I also added an email verification code at sign-up, which keeps fake accounts out of packs.
 
 **Why not pay $5 for one host?** I could have, but working within a $0 budget is a realistic constraint. Each free service has a gap (sleeping, no disk, database pausing), and the design covers each gap with another service. Explaining those trade-offs is part of the job.
 
