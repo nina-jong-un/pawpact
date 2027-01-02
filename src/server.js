@@ -653,6 +653,28 @@ app.get('/api/admin/metrics', requireUser, async (req, res) => {
   res.json(await computeMetrics());
 });
 
+// Email diagnostics for the admin: configuration, recent failures, and a test send to yourself.
+app.get('/api/admin/email', requireUser, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!(await isAdmin(user))) fail(403, 'Admins only');
+  const recent = await db.many(
+    `SELECT name, properties, created_at FROM events WHERE name IN ('email_sent', 'email_failed', 'email_skipped')
+      ORDER BY id DESC LIMIT 10`);
+  res.json({ ...mailer.status(), recent });
+});
+
+app.post('/api/admin/email/test', requireUser, async (req, res) => {
+  const user = await db.one('SELECT * FROM users WHERE id = $1', [req.session.userId]);
+  if (!(await isAdmin(user))) fail(403, 'Admins only');
+  if (!mailer.ENABLED) return res.json({ ok: false, detail: 'Email is off: BREVO_API_KEY or EMAIL_FROM is missing in Render → Environment.' });
+  const ok = await mailer.sendEmail({
+    to: user.email, toName: user.display_name, subject: 'PawPact test email 🐾', heading: 'Email works! 🎉',
+    body: 'If you can read this, PawPact can send sign-up codes, reminders and friend check-ins.', cta: 'Open PawPact',
+    userId: user.id, kind: 'test', priority: 'high',
+  });
+  res.json({ ok, to: user.email, ...mailer.status().last_result });
+});
+
 // ---------- scheduled jobs (called by an external scheduler) ----------
 // On hosts that sleep when idle (Render free), a free scheduler such as cron-job.org calls this
 // every 5 minutes. That wakes the app, sends due reminders and keeps the database active.

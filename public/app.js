@@ -488,6 +488,13 @@
       <div class="stats"><div class="stat"><b>${t.members}</b><span>members</span></div><div class="stat"><b>${t.active_7d}</b><span>active (7d)</span></div><div class="stat"><b>${t.checkins_7d}</b><span>check-ins (7d)</span></div></div>
       <div class="section-title"><h2>Success metrics</h2></div><div class="card">${success}</div>
       <div class="section-title"><h2>Guardrails</h2></div><div class="card">${guards}</div>
+      <div class="section-title"><h2>Email check</h2></div>
+      <div class="card stack">
+        ${S.emailStatus ? `<div class="small">Email is <b>${S.emailStatus.enabled ? 'on' : 'off'}</b>${S.emailStatus.from ? ` · sender ${esc(S.emailStatus.from)}` : ''}${!S.emailStatus.has_api_key ? ' · BREVO_API_KEY missing' : ''}${!S.emailStatus.from ? ' · EMAIL_FROM missing' : ''}</div>
+        ${S.emailStatus.recent.map((e) => `<div class="small"><span class="pill ${e.name === 'email_sent' ? 'green' : 'red'}">${e.name === 'email_sent' ? 'sent' : e.name === 'email_failed' ? 'failed' : 'skipped'}</span> ${esc(e.properties.kind || '')} · ${ago(e.created_at)}${e.properties.detail ? `<div class="muted" style="word-break:break-word">${esc(e.properties.detail)}</div>` : ''}</div>`).join('')}` : ''}
+        ${S.emailTest ? `<div class="${S.emailTest.ok ? 'guard' : 'error'}">${S.emailTest.ok ? `✅ Sent to ${esc(S.emailTest.to)}. Check your inbox and spam.` : `Brevo said: ${esc(S.emailTest.detail || 'unknown error')}${S.emailTest.status ? ` (HTTP ${S.emailTest.status})` : ''}`}</div>` : ''}
+        <button class="btn soft block" data-act="testEmail">📧 Send me a test email</button>
+      </div>
       <p class="small muted center">Last 7 days unless stated · ${new Date(m.generated_at).toLocaleString()}</p>`);
   }
 
@@ -579,6 +586,11 @@
     meColor: async (el) => { S.me = (await api('PATCH', '/api/me', { avatar_color: el.dataset.color })).user; keepForm(render); },
     reminderOff: async () => { S.me = (await api('PATCH', '/api/me', { reminder_time: null })).user; toast('Reminders off'); render(); },
     pushOn, pushOff,
+    testEmail: async () => {
+      S.emailTest = await api('POST', '/api/admin/email/test');
+      S.emailStatus = await api('GET', '/api/admin/email').catch(() => S.emailStatus);
+      $app.innerHTML = adminView();
+    },
     emailToggle: async (el) => {
       const k = el.dataset.key;
       S.me = (await api('PATCH', '/api/me', { [k]: !S.me[k] })).user;
@@ -723,7 +735,9 @@
         case 'me': await refreshPushState(); $app.innerHTML = meView(); break;
         case 'admin':
           $app.innerHTML = adminView();
-          S.metrics = await api('GET', '/api/admin/metrics'); $app.innerHTML = adminView(); break;
+          S.metrics = await api('GET', '/api/admin/metrics');
+          S.emailStatus = await api('GET', '/api/admin/email').catch(() => null);
+          $app.innerHTML = adminView(); break;
         default: $app.innerHTML = homeView();
       }
     } catch (err) {

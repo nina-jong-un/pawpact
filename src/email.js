@@ -9,6 +9,11 @@ const FROM = process.env.EMAIL_FROM || '';
 const FROM_NAME = process.env.EMAIL_FROM_NAME || 'PawPact';
 const DAILY_CAP = Number(process.env.EMAIL_DAILY_CAP) || 280; // stay under Brevo's free 300/day
 const ENABLED = Boolean(API_KEY && FROM);
+let lastResult = null;
+
+function status() {
+  return { enabled: ENABLED, has_api_key: Boolean(API_KEY), from: FROM || null, last_result: lastResult };
+}
 
 function appUrl(path = '/') {
   const base = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/+$/, '');
@@ -62,16 +67,19 @@ async function sendEmail({ to, toName, subject, heading, body, cta, ctaPath = '/
     if (!r.ok) {
       const detail = (await r.text()).slice(0, 300);
       console.error(`[email] Brevo refused (${r.status}): ${detail}`);
-      await db.track(userId, 'email_failed', { kind, status: r.status });
+      await db.track(userId, 'email_failed', { kind, status: r.status, detail });
+      lastResult = { ok: false, status: r.status, detail, at: new Date().toISOString() };
       return false;
     }
     await db.track(userId, 'email_sent', { kind });
+    lastResult = { ok: true, status: r.status, at: new Date().toISOString() };
     return true;
   } catch (err) {
     console.error('[email] send failed', err.message);
-    await db.track(userId, 'email_failed', { kind, error: err.message });
+    await db.track(userId, 'email_failed', { kind, error: err.message, detail: err.message });
+    lastResult = { ok: false, detail: err.message, at: new Date().toISOString() };
     return false;
   }
 }
 
-module.exports = { sendEmail, ENABLED, appUrl, esc };
+module.exports = { sendEmail, ENABLED, appUrl, esc, status };

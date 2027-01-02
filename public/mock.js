@@ -214,6 +214,10 @@
     ['GET', /^\/api\/notifications$/, () => ({ items: notifications })],
     ['POST', /^\/api\/notifications\/read$/, () => { notifications.forEach((n) => { n.read_at = n.read_at || new Date().toISOString(); }); return { ok: true }; }],
     ['POST', /^\/api\/(events|push\/)/, () => ({ ok: true })],
+    ['GET', /^\/api\/admin\/email$/, () => ({ enabled: true, has_api_key: true, from: 'you@example.com', recent: [] })],
+    ['POST', /^\/api\/admin\/email\/test$/, () => ({ ok: true, to: me().email })],
+    ['GET', /^\/api\/admin\/email$/, () => ({ enabled: true, has_api_key: true, from: 'you@example.com', recent: [] })],
+    ['POST', /^\/api\/admin\/email\/test$/, () => ({ ok: true, to: me().email })],
     ['GET', /^\/api\/admin\/metrics$/, () => ({
       generated_at: new Date().toISOString(),
       totals: { members: 15, active_7d: 13, checkins_7d: 71, packs: 3, storage_mb: 118 },
